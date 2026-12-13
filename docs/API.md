@@ -32,7 +32,8 @@ AI endpoints optionally accept `X-LLM-Api-Key`, `X-LLM-Base-Url`,
 | GET | `/api/tasks` | List tasks ordered by deadline |
 | POST | `/api/tasks` | Create `{title, description, priority, estimated_hours, deadline}` |
 | DELETE | `/api/tasks/{id}` | Delete a task |
-| POST | `/api/ai/parse` | Parse a natural-language command `{prompt}` → structured `{intent_type, title, event_type, priority, start_time, end_time, estimated_hours}` (falls back offline) |
+| POST | `/api/ai/parse` | Legacy single-event parse `{prompt}` → `{intent_type, title, event_type, priority, start_time, end_time, estimated_hours}` (falls back offline) |
+| POST | `/api/ai/parse-actions` | **Grounded multi-action parse**: `{prompt}` → `{actions[], summary}`. The user's next-14-days schedules + open tasks (with IDs) are passed to the LLM; returned actions are whitelist- and ID-validated server-side (unknown IDs dropped, max 5). Action types: `create_schedule`, `create_task`, `delete_schedule`, `reschedule_schedule`, `generate_study_plan`, `balance_workload`, `add_semester_event`, `distribute_semester`. The UI previews all actions and executes them via the existing endpoints only after confirmation |
 | POST | `/api/ai/test` | Connectivity check for the configured LLM (Ollama `/api/tags` or cloud `/chat/completions`) |
 
 ## Study plans
@@ -48,7 +49,7 @@ AI endpoints optionally accept `X-LLM-Api-Key`, `X-LLM-Base-Url`,
 | Method | Path | Description |
 |---|---|---|
 | GET | `/api/workload/summary` | Next-7-days daily load `{date, total_hours, event_count, overloaded}` (overload threshold 5 h/day) |
-| POST | `/api/workload/balance` | Relocate lowest-priority flexible blocks off overloaded days; returns `{moved_events_count, details, daily_summary}` |
+| POST | `/api/workload/balance` | Relocate lowest-priority flexible blocks off overloaded days; body `{dry_run}` — when `true`, the balancer runs on copies and returns the same `{moved_events_count, details, daily_summary}` preview **without persisting** anything; default applies the moves |
 
 ## Semester planner
 

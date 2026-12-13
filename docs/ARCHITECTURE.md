@@ -81,3 +81,34 @@ flowchart LR
 5. **Priority-aware workload balancing.** Daily loads above 5 hours are
    relieved by relocating the lowest-priority flexible (`study`/`event`)
    blocks first; `class`/`exam` blocks are never moved automatically.
+
+## 6. Local LLM deployment notes (measured)
+
+The deterministic generators keep the system fully operable offline, but
+local inference was also exercised end-to-end via llama.cpp
+(`llama-server`, build 11669, CUDA) serving a 3B-parameter Q4_K_M GGUF
+model on an NVIDIA GTX 1650 (4 GB VRAM):
+
+- **Throughput / latency:** ≈29 tokens/second generation. Because the
+  model's chat template preserves reasoning output, commands typically
+  took 20–60 seconds (singleton parse ≈21 s; grounded multi-action parse
+  ≈47 s in live API tests).
+- **Grammar-schema fallback:** the strict `response_format: json_schema`
+  constraint was rejected by this model's template (*"Unexpected empty
+  grammar stack"* from the GBNF sampler). The backend therefore retries
+  unconstrained on HTTP 400, relying on prompt instruction plus regex
+  JSON extraction (`clean_json_text`) and Pydantic validation — a
+  graceful-degradation path that keeps llama.cpp usable without
+  structured-output guarantees.
+- **Reasoning-channel handling:** when generation stops inside the
+  reasoning channel, `content` can be empty while the answer sits in
+  `reasoning_content`; the client now reads that channel as a fallback
+  and allows up to 2048 output tokens.
+- **Benchmark outcome (same model, `--cloud` config against
+  `localhost:8080`):** single-event parser 50% fully-correct
+  (intent 75%, type 100%, ≈49 s avg); multi-action parser 70%
+  fully-correct (sequence 70%, count 90%, IDs 100% grounded, ≈57 s avg).
+  Raw results: `backend/benchmarks/results/nlp_benchmark_20261213-234225.csv`.
+  One multi-action case truncated mid-JSON at the token cap and fell
+  back — a known small-model limitation, mitigated by the confirmation
+  preview (no action executes unreviewed).

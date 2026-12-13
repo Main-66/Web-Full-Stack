@@ -7,6 +7,8 @@ import type {
   ScheduleItem,
   ConflictAlert,
   NLPParsedOutput,
+  NLPAction,
+  NLPActionsOutput,
   TaskItem,
   StudyPlanItem,
   DailyLoadItem,
@@ -70,6 +72,7 @@ export default function App() {
   const [nlpInput, setNlpInput] = useState("");
   const [nlpLoading, setNlpLoading] = useState(false);
   const [parsedPreview, setParsedPreview] = useState<NLPParsedOutput | null>(null);
+  const [actionPreview, setActionPreview] = useState<NLPActionsOutput | null>(null);
   const [conflict, setConflict] = useState<ConflictAlert | null>(null);
   const [pendingEvent, setPendingEvent] = useState<{
     id?: string;
@@ -241,6 +244,127 @@ export default function App() {
     }
   };
 
+  // Execute one parsed action through the existing REST endpoints.
+  // Returns "ok" | "conflict" | "error" so batch runs can report per-item status.
+  const executeNLPAction = async (action: NLPAction): Promise<"ok" | "conflict" | "error"> => {
+    try {
+      switch (action.action_type) {
+        case "create_schedule": {
+          const res = await fetch(`${API_BASE}/schedules`, {
+            method: "POST",
+            headers: authHeaders(),
+            body: JSON.stringify({
+              title: action.title,
+              type: action.event_type || "study",
+              priority: action.priority || "medium",
+              start_time: action.start_time,
+              end_time: action.end_time,
+              force: false,
+            }),
+          });
+          if (res.status === 409) {
+            setConflict(await res.json());
+            return "conflict";
+          }
+          return res.ok ? "ok" : "error";
+        }
+        case "create_task": {
+          const res = await fetch(`${API_BASE}/tasks`, {
+            method: "POST",
+            headers: authHeaders(),
+            body: JSON.stringify({
+              title: action.title,
+              description: "Created via AI Natural Language Input",
+              priority: action.priority || "medium",
+              estimated_hours: action.estimated_hours || 2.0,
+              deadline: action.end_time || action.start_time,
+            }),
+          });
+          return res.ok ? "ok" : "error";
+        }
+        case "delete_schedule": {
+          if (!action.target_schedule_id) return "error";
+          const res = await fetch(`${API_BASE}/schedules/${action.target_schedule_id}`, {
+            method: "DELETE",
+            headers: authHeaders(),
+          });
+          return res.ok ? "ok" : "error";
+        }
+        case "reschedule_schedule": {
+          if (!action.target_schedule_id) return "error";
+          const res = await fetch(`${API_BASE}/schedules/${action.target_schedule_id}`, {
+            method: "PATCH",
+            headers: authHeaders(),
+            body: JSON.stringify({ start_time: action.start_time, end_time: action.end_time, force: false }),
+          });
+          if (res.status === 409) {
+            setConflict(await res.json());
+            return "conflict";
+          }
+          return res.ok ? "ok" : "error";
+        }
+        case "generate_study_plan": {
+          if (!action.target_task_id) return "error";
+          const res = await fetch(`${API_BASE}/study-plans/generate`, {
+            method: "POST",
+            headers: authHeaders(),
+            body: JSON.stringify({ task_id: action.target_task_id }),
+          });
+          return res.ok ? "ok" : "error";
+        }
+        case "balance_workload": {
+          const res = await fetch(`${API_BASE}/workload/balance`, {
+            method: "POST",
+            headers: authHeaders(),
+            body: JSON.stringify({ dry_run: false }),
+          });
+          return res.ok ? "ok" : "error";
+        }
+        case "add_semester_event": {
+          if (semesterPlans.length === 0) return "error";
+          const res = await fetch(`${API_BASE}/semester-events`, {
+            method: "POST",
+            headers: authHeaders(),
+            body: JSON.stringify({
+              semester_plan_id: semesterPlans[0].id,
+              title: action.title,
+              type: action.semester_event_type || "exam",
+              date: action.end_time || action.start_time,
+            }),
+          });
+          return res.ok ? "ok" : "error";
+        }
+        case "distribute_semester": {
+          if (semesterPlans.length === 0) return "error";
+          const res = await fetch(`${API_BASE}/semester-plans/${semesterPlans[0].id}/distribute`, {
+            method: "POST",
+            headers: authHeaders(),
+          });
+          return res.ok ? "ok" : "error";
+        }
+        default:
+          return "error";
+      }
+    } catch {
+      return "error";
+    }
+  };
+
+  const handleConfirmActions = async () => {
+    if (!actionPreview) return;
+    const results: string[] = [];
+    for (const action of actionPreview.actions) {
+      const status = await executeNLPAction(action);
+      results.push(`${action.action_type}: ${status.toUpperCase()}`);
+    }
+    setActionPreview(null);
+    setNlpInput("");
+    refreshAll();
+    if (results.some((r) => r.endsWith("CONFLICT") || r.endsWith("ERROR"))) {
+      alert(`AI command partially applied:\n${results.join("\n")}\n\nConflicting items were NOT saved — use the Conflict Alert below to resolve them.`);
+    }
+  };
+
   const handleConfirmNLP = async () => {
     if (!parsedPreview) return;
     if (parsedPreview.intent_type === "task") {
@@ -278,12 +402,18 @@ export default function App() {
     if (!nlpInput.trim()) return;
     setNlpLoading(true);
     try {
-      const res = await fetch(`${API_BASE}/ai/parse`, {
+      const res = await fetch(`${API_BASE}/ai/parse-actions`, {
         method: "POST",
         headers: authHeaders(),
         body: JSON.stringify({ prompt: nlpInput }),
       });
-      setParsedPreview(await res.json());
+      if (!res.ok) throw new Error(`AI parser returned ${res.status}`);
+      const data: NLPActionsOutput = await res.json();
+      if (!Array.isArray(data.actions)) throw new Error("Unexpected AI parser response");
+      setActionPreview(data);
+      setParsedPreview(null);
+    } catch {
+      alert("Failed to reach the backend AI parser.");
     } finally {
       setNlpLoading(false);
     }
@@ -609,9 +739,52 @@ export default function App() {
 
       {/* Natural Language Input Bar */}
       <form onSubmit={handleNLPSubmit} style={{ display: "flex", gap: "12px", background: "#f8fafc", padding: "16px", borderRadius: "8px", border: "1px solid #cbd5e1", marginBottom: "24px" }}>
-        <input type="text" value={nlpInput} onChange={(e) => setNlpInput(e.target.value)} placeholder='Natural Language Command: e.g., "Schedule a 2-hour study block before Friday exam at 14:00"' style={{ ...inputStyle, flex: 1, fontSize: "15px" }} />
+        <input type="text" value={nlpInput} onChange={(e) => setNlpInput(e.target.value)} placeholder='Try: "Add OS lecture tomorrow 10-12, cancel my Friday study session, and make a study plan for Databases"' style={{ ...inputStyle, flex: 1, fontSize: "15px" }} />
         <button type="submit" disabled={nlpLoading} style={{ background: "#0f172a", color: "white", padding: "10px 20px", borderRadius: "6px", border: "none", cursor: "pointer", fontWeight: 600, fontSize: "15px" }}>{nlpLoading ? "Parsing..." : "AI Parse Command"}</button>
       </form>
+
+      {actionPreview && (
+        <div style={{ background: "#eff6ff", border: "1px solid #60a5fa", padding: "16px", borderRadius: "8px", marginBottom: "24px", color: "#1e3a8a", fontSize: "15px" }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: "12px" }}>
+            <div style={{ flex: 1 }}>
+              <strong>AI understood ({actionPreview.actions.length} action{actionPreview.actions.length === 1 ? "" : "s"}):</strong>{" "}
+              {actionPreview.summary || "Review the actions below before applying."}
+              <ul style={{ margin: "10px 0 0", paddingLeft: "20px" }}>
+                {actionPreview.actions.map((a, i) => {
+                  const label =
+                    a.action_type === "create_schedule"
+                      ? `Create ${a.event_type.toUpperCase()} "${a.title}" — ${a.start_time.replace("T", " ")} → ${a.end_time.replace("T", " ")}`
+                      : a.action_type === "create_task"
+                      ? `Create task "${a.title}" (${a.priority.toUpperCase()}, ${a.estimated_hours}h) — deadline ${a.end_time.replace("T", " ")}`
+                      : a.action_type === "delete_schedule"
+                      ? `Delete "${a.target_schedule_title || a.title}"`
+                      : a.action_type === "reschedule_schedule"
+                      ? `Move "${a.target_schedule_title || a.title}" → ${a.start_time.replace("T", " ")} → ${a.end_time.replace("T", " ")}`
+                      : a.action_type === "generate_study_plan"
+                      ? `Generate study plan for "${a.target_task_title || a.title}"`
+                      : a.action_type === "balance_workload"
+                      ? "Balance this week's workload (move lowest-priority blocks off overloaded days)"
+                      : a.action_type === "add_semester_event"
+                      ? `Add semester milestone "${a.title}" (${a.semester_event_type.toUpperCase()}${a.end_time ? `, ${a.end_time.replace("T", " ")}` : ""})`
+                      : a.action_type === "distribute_semester"
+                      ? "Distribute semester prep sessions into free calendar slots"
+                      : `${a.action_type}: ${a.title}`;
+                  return <li key={i} style={{ marginBottom: "4px" }}>{label}</li>;
+                })}
+              </ul>
+              {actionPreview.actions.length === 0 && (
+                <div style={{ marginTop: "8px", color: "#991b1b" }}>No valid actions found — try rephrasing (e.g. mention exact titles/times).</div>
+              )}
+            </div>
+            <div style={{ display: "flex", gap: "10px", flexShrink: 0 }}>
+              <button onClick={handleConfirmActions} disabled={actionPreview.actions.length === 0} style={{ background: actionPreview.actions.length === 0 ? "#94a3b8" : "#16a34a", color: "white", padding: "8px 16px", borderRadius: "6px", border: "none", cursor: actionPreview.actions.length === 0 ? "not-allowed" : "pointer", fontSize: "14px", fontWeight: 600 }}>
+                Apply {actionPreview.actions.length} action{actionPreview.actions.length === 1 ? "" : "s"}
+              </button>
+              <button onClick={() => setActionPreview(null)} style={{ background: "#e2e8f0", padding: "8px 16px", borderRadius: "6px", border: "none", cursor: "pointer", color: "#0f172a", fontSize: "14px" }}>Cancel</button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {parsedPreview && (
         <div style={{ background: "#eff6ff", border: "1px solid #60a5fa", padding: "16px", borderRadius: "8px", marginBottom: "24px", display: "flex", justifyContent: "space-between", alignItems: "center", color: "#1e3a8a", fontSize: "15px" }}>

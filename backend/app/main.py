@@ -1,4 +1,7 @@
+import copy
 import uuid
+from datetime import datetime, timedelta
+
 import httpx
 from fastapi import FastAPI, Depends, HTTPException, Header
 from fastapi.middleware.cors import CORSMiddleware
@@ -18,14 +21,15 @@ from app.models import (
 from app.schemas import (
     UserRegister, UserLogin, TokenResponse,
     ScheduleCreate, ScheduleUpdate, ScheduleResponse,
-    TaskCreate, TaskResponse, NLPRequest, NLPParsedOutput, ConflictAlert,
+    TaskCreate, TaskResponse, NLPRequest, NLPParsedOutput, NLPActionsOutput,
+    ConflictAlert,
     StudyPlanGenerateRequest, StudyPlanResponse, StudySessionResponse,
-    WorkloadBalanceResponse, DailyLoadItem,
+    WorkloadBalanceResponse, WorkloadBalanceRequest, DailyLoadItem,
     SemesterPlanCreate, SemesterEventCreate, SemesterPlanResponse, SemesterEventResponse
 )
 from app.auth import hash_password, verify_password, create_access_token
 from app.services.conflict_detector import find_overlapping_schedules, suggest_resolution_slots
-from app.services.ai_nlp import parse_natural_language_command, validate_base_url
+from app.services.ai_nlp import parse_natural_language_command, parse_natural_language_actions, validate_base_url
 from app.services.study_planner import (
     generate_subtopics_with_ai,
     allocate_study_slots,
@@ -303,6 +307,75 @@ async def ai_parse_input(
         model=x_llm_model
     )
 
+@app.post("/api/ai/parse-actions", response_model=NLPActionsOutput)
+async def ai_parse_actions(
+    payload: NLPRequest,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+    x_llm_api_key: str = Header(None),
+    x_llm_base_url: str = Header(None),
+    x_llm_model: str = Header(None)
+):
+    """Grounded multi-action parse: the user's upcoming schedules and open
+    tasks (with IDs) are included in the prompt so delete/reschedule/
+    generate-study-plan actions can reference real items. Every returned
+    ID is then validated against the user's data — unknown or other-users'
+    references are dropped before the response reaches the UI."""
+    now = datetime.now()
+    horizon = now + timedelta(days=14)
+
+    sched_res = await db.execute(
+        select(Schedule)
+        .where(Schedule.user_id == user.id, Schedule.start_time >= now, Schedule.start_time <= horizon)
+        .order_by(Schedule.start_time)
+        .limit(60)
+    )
+    upcoming = list(sched_res.scalars().all())
+    schedules_context = "\n".join(
+        f"- id={s.id} | '{s.title}' [{s.type}] {s.start_time.isoformat()} -> {s.end_time.isoformat()}"
+        for s in upcoming
+    )
+
+    task_res = await db.execute(
+        select(Task).where(Task.user_id == user.id).order_by(Task.deadline).limit(40)
+    )
+    user_tasks = list(task_res.scalars().all())
+    tasks_context = "\n".join(
+        f"- id={t.id} | '{t.title}' [{t.priority}] deadline {t.deadline.isoformat()}, {t.estimated_hours}h"
+        for t in user_tasks
+    )
+
+    parsed = await parse_natural_language_actions(
+        payload.prompt,
+        schedules_context=schedules_context,
+        tasks_context=tasks_context,
+        api_key=x_llm_api_key,
+        base_url=x_llm_base_url,
+        model=x_llm_model
+    )
+
+    valid_schedule_ids = {str(s.id) for s in upcoming}
+    valid_task_ids = {str(t.id) for t in user_tasks}
+    valid_actions = {
+        "create_schedule", "create_task", "delete_schedule", "reschedule_schedule",
+        "generate_study_plan", "balance_workload", "add_semester_event", "distribute_semester",
+    }
+
+    validated = []
+    for action in parsed.actions:
+        if action.action_type not in valid_actions:
+            continue
+        if action.action_type in ("delete_schedule", "reschedule_schedule"):
+            if action.target_schedule_id not in valid_schedule_ids:
+                continue
+        if action.action_type == "generate_study_plan":
+            if action.target_task_id not in valid_task_ids:
+                continue
+        validated.append(action)
+
+    parsed.actions = validated[:5]
+    return parsed
+
 # ==================== 4. SMART STUDY SESSION GENERATOR ====================
 
 @app.post("/api/study-plans/generate", response_model=StudyPlanResponse)
@@ -430,9 +503,26 @@ async def get_workload_summary(db: AsyncSession = Depends(get_db), user: User = 
     return compute_daily_summary(schedules)
 
 @app.post("/api/workload/balance", response_model=WorkloadBalanceResponse)
-async def trigger_workload_balance(db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+async def trigger_workload_balance(
+    payload: WorkloadBalanceRequest = None,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user)
+):
     res = await db.execute(select(Schedule).where(Schedule.user_id == user.id))
     schedules = list(res.scalars().all())
+
+    dry_run = bool(payload and payload.dry_run)
+    if dry_run:
+        # Run the balancer on detached copies so nothing is persisted;
+        # the response previews exactly which blocks would move.
+        copies = [copy.copy(s) for s in schedules]
+        moved_count, logs = balance_weekly_workload(copies, daily_max_hours=5.0)
+        preview_summary = compute_daily_summary(copies, daily_max_hours=5.0)
+        return WorkloadBalanceResponse(
+            moved_events_count=moved_count,
+            details=logs if logs else ["Workload is already balanced across the next 7 days."],
+            daily_summary=preview_summary
+        )
 
     moved_count, logs = balance_weekly_workload(schedules, daily_max_hours=5.0)
     await db.commit()

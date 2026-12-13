@@ -26,7 +26,18 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from app.schemas import NLPParsedOutput  # noqa: E402
-from app.services.ai_nlp import parse_natural_language_command  # noqa: E402
+from app.services.ai_nlp import parse_natural_language_actions, parse_natural_language_command  # noqa: E402
+
+# Minimal grounding context so grounded prompts (delete/reschedule/plan)
+# are measurable in the benchmark.
+BENCH_SCHEDULES = (
+    "- id=bench-sched-1 | 'Algorithms Lecture' [class] 2026-12-14T10:00:00 -> 2026-12-14T12:00:00\n"
+    "- id=bench-sched-2 | 'Databases Lecture' [class] 2026-12-15T09:00:00 -> 2026-12-15T11:00:00\n"
+    "- id=bench-sched-3 | 'Evening Study Block' [study] 2026-12-13T19:00:00 -> 2026-12-13T21:00:00"
+)
+BENCH_TASKS = (
+    "- id=bench-task-1 | 'Database Systems Final' [high] deadline 2026-12-20T09:00:00, 6.0h"
+)
 
 # Gold set: prompt -> expected intent / type / priority (times are fuzzy:
 # we only check that a parseable time was produced, since relative dates
@@ -44,6 +55,21 @@ GOLD = [
     ("Urgent: prepare the presentation for tomorrow's 11:00 class", "schedule", "study", "high"),
     ("Plan a 1-hour review session right after the 13:00 lecture today", "schedule", "study", "medium"),
     ("I need to revise Linear Algebra for 2 hours before the exam on Friday", "task", "study", "medium"),
+]
+
+# Action gold set for the grounded multi-action parser (parse-actions).
+# (prompt, expected action_types in order, category)
+GOLD_ACTIONS = [
+    ("Add OS lecture tomorrow 10-12 and a 2-hour DB revision at 14:00", ["create_schedule", "create_schedule"], "batch-create"),
+    ("Cancel my Algorithms Lecture tomorrow", ["delete_schedule"], "grounded-delete"),
+    ("Move my Databases lecture to Friday 9am", ["reschedule_schedule"], "grounded-reschedule"),
+    ("Make a study plan for my Database Systems Final task", ["generate_study_plan"], "generate-plan"),
+    ("Balance this week's workload please", ["balance_workload"], "balance"),
+    ("Even out my overloaded days", ["balance_workload"], "balance"),
+    ("Add an Algorithms midterm to my semester on Oct 20", ["add_semester_event"], "semester-add"),
+    ("Spread prep sessions before my high-risk exam week", ["distribute_semester"], "semester-distribute"),
+    ("Book a 1-hour revision today at 18:00 and cancel the evening study block", ["create_schedule", "delete_schedule"], "mixed"),
+    ("Schedule a low priority review tomorrow morning", ["create_schedule"], "single-create"),
 ]
 
 
@@ -74,7 +100,11 @@ async def run_config(name: str, **kwargs):
         rows.append(
             {
                 "config": name,
+                "benchmark": "single",
+                "category": "single-event",
                 "prompt": prompt,
+                "expected_sequence": intent,
+                "got_sequence": (result.intent_type if result else ""),
                 "expected_intent": intent,
                 "got_intent": result.intent_type if result else "",
                 "expected_type": etype,
@@ -87,6 +117,67 @@ async def run_config(name: str, **kwargs):
                 "latency_s": round(latency, 3),
                 "error": error,
                 **{f"check_{k}": v for k, v in checks.items()},
+                "all_correct": all(checks.values()),
+            }
+        )
+    return rows
+
+
+async def run_actions_config(name: str, **kwargs):
+    """Benchmark the grounded multi-action parser: action-type sequence
+    match, count match, and whether referenced IDs exist in the context."""
+    rows = []
+    for prompt, expected_types, category in GOLD_ACTIONS:
+        t0 = time.perf_counter()
+        try:
+            result = await parse_natural_language_actions(
+                prompt,
+                schedules_context=BENCH_SCHEDULES,
+                tasks_context=BENCH_TASKS,
+                **kwargs,
+            )
+            got_types = [a.action_type for a in result.actions]
+            checks = {
+                "types_match": got_types == expected_types,
+                "count_match": len(got_types) == len(expected_types),
+                "ids_grounded": all(
+                    (a.target_schedule_id in ("", "bench-sched-1", "bench-sched-2", "bench-sched-3"))
+                    and (a.target_task_id in ("", "bench-task-1"))
+                    for a in result.actions
+                ),
+                "clean_titles": all("Offline Fallback" not in a.title for a in result.actions),
+            }
+            error = ""
+        except Exception as exc:
+            result = None
+            got_types = []
+            checks = {k: False for k in ("types_match", "count_match", "ids_grounded", "clean_titles")}
+            error = str(exc)[:120]
+        latency = time.perf_counter() - t0
+        rows.append(
+            {
+                "config": f"{name}-actions",
+                "benchmark": "actions",
+                "category": category,
+                "prompt": prompt,
+                "expected_sequence": ",".join(expected_types),
+                "got_sequence": ",".join(got_types),
+                "expected_intent": "",
+                "got_intent": "",
+                "expected_type": "",
+                "got_type": "",
+                "expected_priority": "",
+                "got_priority": "",
+                "got_title": (result.actions[0].title if result and result.actions else ""),
+                "start_time": "",
+                "end_time": "",
+                "latency_s": round(latency, 3),
+                "error": error,
+                "check_intent": checks["types_match"],
+                "check_type": checks["count_match"],
+                "check_priority": checks["ids_grounded"],
+                "check_has_times": checks["clean_titles"],
+                "check_clean_title": all(checks.values()),
                 "all_correct": all(checks.values()),
             }
         )
@@ -117,6 +208,10 @@ async def main():
     for name, kwargs in configs:
         print(f"Running config: {name} ...")
         all_rows.extend(await run_config(name, **kwargs))
+
+    for name, kwargs in configs:
+        print(f"Running actions config: {name} ...")
+        all_rows.extend(await run_actions_config(name, **kwargs))
 
     out_dir = Path(__file__).resolve().parent / "results"
     out_dir.mkdir(parents=True, exist_ok=True)

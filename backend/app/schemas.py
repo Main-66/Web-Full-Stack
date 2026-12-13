@@ -77,6 +77,7 @@ class NLPRequest(BaseModel):
     prompt: str
 
 class NLPParsedOutput(BaseModel):
+    """Legacy single-event parse result (kept for backward compatibility)."""
     intent_type: str = Field(description="Either 'schedule' for a specific time block or 'task' for a deadline item")
     title: str = Field(description="Concise title of the class, exam, study block, or task")
     event_type: str = Field(default="study", description="One of: class, exam, event, study")
@@ -84,6 +85,39 @@ class NLPParsedOutput(BaseModel):
     start_time: str = Field(description="ISO 8601 start datetime YYYY-MM-DDTHH:MM:SS")
     end_time: str = Field(description="ISO 8601 end datetime YYYY-MM-DDTHH:MM:SS")
     estimated_hours: float = Field(default=1.0, description="Duration in hours")
+
+class NLPAction(BaseModel):
+    """One typed action the user asked for in plain English.
+
+    The LLM only *translates* intent into this whitelist; the backend
+    validates every reference against the user's real data and the UI
+    previews every action before anything executes.
+    """
+    action_type: str = Field(
+        description=(
+            "One of: create_schedule, create_task, delete_schedule, "
+            "reschedule_schedule, generate_study_plan, balance_workload, "
+            "add_semester_event, distribute_semester"
+        )
+    )
+    title: str = Field(default="", description="Concise title for creates; matched title for targeted actions")
+    event_type: str = Field(default="study", description="One of: class, exam, event, study")
+    priority: str = Field(default="medium", description="One of: low, medium, high")
+    start_time: str = Field(default="", description="ISO 8601 start (creates/reschedules); end_time for tasks")
+    end_time: str = Field(default="", description="ISO 8601 end (creates/reschedules)")
+    estimated_hours: float = Field(default=1.0, description="Duration in hours (create_task)")
+    target_schedule_id: str = Field(default="", description="Exact schedule UUID from the grounding context (delete/reschedule)")
+    target_schedule_title: str = Field(default="", description="Title of the schedule to delete/reschedule, as shown in the context")
+    target_task_id: str = Field(default="", description="Exact task UUID from the grounding context (generate_study_plan)")
+    target_task_title: str = Field(default="", description="Title of the task to generate a study plan for")
+    semester_event_type: str = Field(default="exam", description="exam, midterm, project, or deadline (add_semester_event)")
+
+class NLPActionsOutput(BaseModel):
+    actions: List[NLPAction]
+    summary: str = Field(default="", description="One-sentence human-readable summary of what the user asked for")
+
+class WorkloadBalanceRequest(BaseModel):
+    dry_run: bool = False
 
 # --- Smart Study Session Generator Schemas ---
 class SubtopicItem(BaseModel):

@@ -164,3 +164,85 @@ def test_task_and_study_plan_flow_offline(client):
     assert schedules.status_code == 200
     study_blocks = [s for s in schedules.json() if s["type"] == "study"]
     assert len(study_blocks) == len(plan["sessions"])
+
+
+def test_parse_actions_validates_grounded_ids(client, monkeypatch):
+    """The grounded parser endpoint must drop actions referencing unknown
+    or other-users' IDs, and cap the action list — the LLM's output is
+    never trusted blindly."""
+    from app.schemas import NLPActionsOutput, NLPAction
+
+    token = _register(client)
+    headers = {"Authorization": f"Bearer {token}"}
+    start = (datetime.now() + timedelta(days=1)).replace(hour=10, minute=0, second=0, microsecond=0)
+    created = client.post(
+        "/api/schedules",
+        headers=headers,
+        json={
+            "title": "Algorithms Lecture",
+            "type": "class",
+            "start_time": start.isoformat(),
+            "end_time": (start + timedelta(hours=2)).isoformat(),
+        },
+    )
+    assert created.status_code == 200, created.text
+    real_id = created.json()["id"]
+
+    async def fake_parse(prompt, schedules_context="", tasks_context="", **kwargs):
+        return NLPActionsOutput(
+            actions=[
+                NLPAction(action_type="delete_schedule", target_schedule_id=real_id, target_schedule_title="Algorithms Lecture"),
+                NLPAction(action_type="delete_schedule", target_schedule_id="00000000-0000-0000-0000-000000000000", target_schedule_title="Ghost"),
+                NLPAction(action_type="generate_study_plan", target_task_id="11111111-1111-1111-1111-111111111111", target_task_title="Nope"),
+                NLPAction(action_type="nuke_everything"),
+            ],
+            summary="test",
+        )
+
+    monkeypatch.setattr(app_main, "parse_natural_language_actions", fake_parse)
+    res = client.post("/api/ai/parse-actions", headers=headers, json={"prompt": "cancel my lecture"})
+    assert res.status_code == 200, res.text
+    actions = res.json()["actions"]
+    assert len(actions) == 1
+    assert actions[0]["action_type"] == "delete_schedule"
+    assert actions[0]["target_schedule_id"] == real_id
+
+
+def test_workload_balance_dry_run_does_not_persist(client):
+    """dry_run=True must preview moves without changing stored schedules;
+    dry_run=False (the default) applies them."""
+    token = _register(client)
+    headers = {"Authorization": f"Bearer {token}"}
+    today = datetime.now().date()
+    base = datetime.combine(today, datetime.min.time()).replace(hour=9)
+
+    # 6 hours of flexible study blocks today -> overloaded (>5h cap)
+    for i in range(3):
+        res = client.post(
+            "/api/schedules",
+            headers=headers,
+            json={
+                "title": f"Study block {i}",
+                "type": "study",
+                "priority": "low",
+                "start_time": (base + timedelta(hours=2 * i)).isoformat(),
+                "end_time": (base + timedelta(hours=2 * i + 2)).isoformat(),
+            },
+        )
+        assert res.status_code == 200, res.text
+
+    before = client.get("/api/schedules", headers=headers).json()
+    before_times = {(s["title"], s["start_time"]) for s in before}
+
+    dry = client.post("/api/workload/balance", headers=headers, json={"dry_run": True})
+    assert dry.status_code == 200, dry.text
+    assert dry.json()["moved_events_count"] >= 1
+
+    after_dry = client.get("/api/schedules", headers=headers).json()
+    after_times = {(s["title"], s["start_time"]) for s in after_dry}
+    assert before_times == after_times, "dry run must not persist any moves"
+
+    applied = client.post("/api/workload/balance", headers=headers, json={"dry_run": False})
+    assert applied.status_code == 200, applied.text
+    after_apply = client.get("/api/schedules", headers=headers).json()
+    assert {(s["title"], s["start_time"]) for s in after_apply} != before_times
