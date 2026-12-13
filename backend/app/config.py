@@ -6,6 +6,12 @@ class Settings(BaseSettings):
     JWT_ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 1440
 
+    # Demo mode: when True, requests without a JWT fall back to the seeded demo
+    # account and the demo user is auto-created at startup. Keep False in production.
+    DEMO_MODE: bool = True
+    DEMO_EMAIL: str = "student@unideb.hu"
+    DEMO_PASSWORD: str = "thesis2026"
+
     # LLM-Agnostic Configuration: "ollama" or "openai_compatible"
     LLM_PROVIDER: str = "ollama"
     OLLAMA_BASE_URL: str = "http://localhost:11434"

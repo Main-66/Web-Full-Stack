@@ -31,6 +31,7 @@ class Schedule(Base):
     user_id = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
     title = Column(String(255), nullable=False)
     type = Column(String(50), default="event")  # class, exam, event, study
+    priority = Column(String(20), default="medium")  # low, medium, high — used by the workload balancer
     start_time = Column(DateTime, nullable=False, index=True)
     end_time = Column(DateTime, nullable=False, index=True)
 

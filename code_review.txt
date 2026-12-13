@@ -1,0 +1,2427 @@
+﻿=== FILE: README.md ===
+# Web-Full-Stack
+
+### You know what to do. 
+
+if you use terminal:
+
+    Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
+
+## How to run
+
+**1. Database**
+```bash
+docker compose up -d
+```
+
+**2. Backend**
+```bash
+cd backend
+python -m venv venv
+venv\Scripts\activate
+pip install -r requirements.txt
+uvicorn app.main:app --reload --port 8000
+```
+
+**3. Frontend**
+```bash
+cd frontend
+npm install
+npm run dev
+```
+
+Open **`http://localhost:5173`** *(works offline even if Ollama isn't running)*.
+
+=== FILE: backend/app/__init__.py ===
+# app package
+
+=== FILE: backend/app/auth.py ===
+from datetime import datetime, timedelta
+from jose import jwt, JWTError
+from passlib.context import CryptContext
+from app.config import settings
+
+pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+
+def hash_password(password: str) -> str:
+    return pwd_context.hash(password)
+
+def verify_password(plain: str, hashed: str) -> bool:
+    return pwd_context.verify(plain, hashed)
+
+def create_access_token(data: dict) -> str:
+    to_encode = data.copy()
+    expire = datetime.utcnow() + timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
+    to_encode.update({"exp": expire})
+    return jwt.encode(to_encode, settings.JWT_SECRET, algorithm=settings.JWT_ALGORITHM)
+
+=== FILE: backend/app/config.py ===
+from pydantic_settings import BaseSettings
+
+class Settings(BaseSettings):
+    DATABASE_URL: str = "postgresql+asyncpg://thesis_user:thesis_password@localhost:5432/schedule_ai"
+    JWT_SECRET: str = "super-secret-thesis-jwt-key-change-in-prod"
+    JWT_ALGORITHM: str = "HS256"
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = 1440
+
+    # LLM-Agnostic Configuration: "ollama" or "openai_compatible"
+    LLM_PROVIDER: str = "ollama"
+    OLLAMA_BASE_URL: str = "http://localhost:11434"
+    OLLAMA_MODEL: str = "llama3.1:8b"  # Can be switched to "mistral"
+    CLOUD_API_KEY: str = ""
+    CLOUD_BASE_URL: str = "https://api.openai.com/v1"
+    CLOUD_MODEL: str = "gpt-4o-mini"
+
+settings = Settings()
+
+=== FILE: backend/app/database.py ===
+from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
+from sqlalchemy.orm import declarative_base
+from app.config import settings
+
+engine = create_async_engine(settings.DATABASE_URL, echo=False)
+AsyncSessionLocal = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+Base = declarative_base()
+
+async def get_db():
+    async with AsyncSessionLocal() as session:
+        yield session
+
+=== FILE: backend/app/main.py ===
+import uuid
+import httpx
+from fastapi import FastAPI, Depends, HTTPException, Header
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select
+from uuid import UUID
+from typing import Optional
+from jose import jwt, JWTError
+
+from app.config import settings
+from app.database import engine, Base, get_db, AsyncSessionLocal
+from app.models import (
+    User, Schedule, Task, Conflict,
+    StudyPlan, StudySession, SemesterPlan, SemesterEvent
+)
+from app.schemas import (
+    UserRegister, UserLogin, TokenResponse,
+    ScheduleCreate, ScheduleUpdate, ScheduleResponse,
+    TaskCreate, TaskResponse, NLPRequest, NLPParsedOutput, ConflictAlert,
+    StudyPlanGenerateRequest, StudyPlanResponse, StudySessionResponse,
+    WorkloadBalanceResponse, DailyLoadItem,
+    SemesterPlanCreate, SemesterEventCreate, SemesterPlanResponse, SemesterEventResponse
+)
+from app.auth import hash_password, verify_password, create_access_token
+from app.services.conflict_detector import find_overlapping_schedules, suggest_resolution_slots
+from app.services.ai_nlp import parse_natural_language_command, validate_base_url
+from app.services.study_planner import (
+    generate_subtopics_with_ai,
+    allocate_study_slots,
+    balance_weekly_workload,
+    compute_daily_summary,
+    evaluate_semester_risks
+)
+
+app = FastAPI(title="Web-Based AI-Assisted Schedule Management System")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+DEMO_EMAIL = "student@unideb.hu"
+
+@app.on_event("startup")
+async def startup_event():
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    async with AsyncSessionLocal() as db:
+        result = await db.execute(select(User).where(User.email == DEMO_EMAIL))
+        user = result.scalar_one_or_none()
+        if not user:
+            demo_user = User(
+                name="Demo Student",
+                email=DEMO_EMAIL,
+                password_hash=hash_password("thesis2026")
+            )
+            db.add(demo_user)
+            await db.commit()
+
+async def get_current_user(
+    authorization: Optional[str] = Header(default=None),
+    db: AsyncSession = Depends(get_db)
+) -> User:
+    if authorization:
+        if not authorization.startswith("Bearer "):
+            raise HTTPException(status_code=401, detail="Invalid authorization header")
+        token = authorization.split(" ", 1)[1]
+        try:
+            payload = jwt.decode(token, settings.JWT_SECRET, algorithms=[settings.JWT_ALGORITHM])
+            email = payload.get("email")
+            if not email:
+                raise HTTPException(status_code=401, detail="Invalid token payload")
+            res = await db.execute(select(User).where(User.email == email))
+            user = res.scalar_one_or_none()
+            if not user:
+                raise HTTPException(status_code=401, detail="User not found")
+            return user
+        except JWTError:
+            raise HTTPException(status_code=401, detail="Invalid or expired token")
+
+    # Demo Fallback when unauthenticated
+    result = await db.execute(select(User).where(User.email == DEMO_EMAIL))
+    return result.scalar_one()
+
+# ==================== 1. AUTHENTICATION (JWT) ====================
+
+@app.post("/api/auth/register", response_model=TokenResponse)
+async def register_user(payload: UserRegister, db: AsyncSession = Depends(get_db)):
+    existing = await db.execute(select(User).where(User.email == payload.email))
+    if existing.scalar_one_or_none():
+        raise HTTPException(status_code=400, detail="Email already registered")
+
+    new_user = User(
+        name=payload.name,
+        email=payload.email,
+        password_hash=hash_password(payload.password)
+    )
+    db.add(new_user)
+    await db.commit()
+    await db.refresh(new_user)
+
+    token = create_access_token({"sub": str(new_user.id), "email": new_user.email})
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "user": {"id": str(new_user.id), "name": new_user.name, "email": new_user.email}
+    }
+
+@app.post("/api/auth/login", response_model=TokenResponse)
+async def login_user(payload: UserLogin, db: AsyncSession = Depends(get_db)):
+    res = await db.execute(select(User).where(User.email == payload.email))
+    user = res.scalar_one_or_none()
+    if not user or not verify_password(payload.password, user.password_hash):
+        raise HTTPException(status_code=401, detail="Invalid email or password")
+
+    token = create_access_token({"sub": str(user.id), "email": user.email})
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "user": {"id": str(user.id), "name": user.name, "email": user.email}
+    }
+
+# ==================== 2. SCHEDULES & CONFLICT ENGINE ====================
+
+@app.get("/api/schedules", response_model=list[ScheduleResponse])
+async def list_schedules(db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+    result = await db.execute(select(Schedule).where(Schedule.user_id == user.id).order_by(Schedule.start_time))
+    return result.scalars().all()
+
+@app.post("/api/schedules")
+async def create_schedule(
+    payload: ScheduleCreate,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user)
+):
+    if payload.end_time <= payload.start_time:
+        raise HTTPException(status_code=400, detail="End time must be after start time.")
+
+    result = await db.execute(select(Schedule).where(Schedule.user_id == user.id))
+    existing = list(result.scalars().all())
+
+    start_naive = payload.start_time.replace(tzinfo=None)
+    end_naive = payload.end_time.replace(tzinfo=None)
+    candidate_id = uuid.uuid4()
+
+    overlaps = find_overlapping_schedules(existing, start_naive, end_naive)
+
+    if overlaps and not payload.force:
+        suggestions = suggest_resolution_slots(existing, start_naive, end_naive)
+        for conflict_sched in overlaps:
+            db.add(Conflict(
+                user_id=user.id,
+                session_a_id=conflict_sched.id,
+                session_b_id=candidate_id,
+                resolved=False
+            ))
+        await db.commit()
+
+        alert = ConflictAlert(
+            message=f"Time slot conflicts with {len(overlaps)} existing event(s).",
+            conflicting_events=[ScheduleResponse.model_validate(o) for o in overlaps],
+            suggested_resolutions=suggestions
+        )
+        return JSONResponse(status_code=409, content=alert.model_dump(mode="json"))
+
+    new_sched = Schedule(
+        id=candidate_id,
+        user_id=user.id,
+        title=payload.title,
+        type=payload.type,
+        start_time=start_naive,
+        end_time=end_naive
+    )
+    db.add(new_sched)
+    await db.commit()
+    await db.refresh(new_sched)
+    return ScheduleResponse.model_validate(new_sched)
+
+@app.patch("/api/schedules/{schedule_id}")
+async def move_schedule(
+    schedule_id: UUID,
+    payload: ScheduleUpdate,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user)
+):
+    if payload.end_time <= payload.start_time:
+        raise HTTPException(status_code=400, detail="End time must be after start time.")
+
+    sched_res = await db.execute(select(Schedule).where(Schedule.id == schedule_id, Schedule.user_id == user.id))
+    sched = sched_res.scalar_one_or_none()
+    if not sched:
+        raise HTTPException(status_code=404, detail="Schedule not found")
+
+    all_res = await db.execute(select(Schedule).where(Schedule.user_id == user.id))
+    existing = list(all_res.scalars().all())
+
+    start_naive = payload.start_time.replace(tzinfo=None)
+    end_naive = payload.end_time.replace(tzinfo=None)
+
+    overlaps = find_overlapping_schedules(existing, start_naive, end_naive, exclude_id=schedule_id)
+    if overlaps and not payload.force:
+        suggestions = suggest_resolution_slots(existing, start_naive, end_naive)
+        for conflict_sched in overlaps:
+            db.add(Conflict(
+                user_id=user.id,
+                session_a_id=conflict_sched.id,
+                session_b_id=schedule_id,
+                resolved=False
+            ))
+        await db.commit()
+
+        alert = ConflictAlert(
+            message=f"Rescheduled slot overlaps with '{overlaps[0].title}'.",
+            conflicting_events=[ScheduleResponse.model_validate(o) for o in overlaps],
+            suggested_resolutions=suggestions
+        )
+        return JSONResponse(status_code=409, content=alert.model_dump(mode="json"))
+
+    sched.start_time = start_naive
+    sched.end_time = end_naive
+    await db.commit()
+    await db.refresh(sched)
+    return ScheduleResponse.model_validate(sched)
+
+@app.delete("/api/schedules/{schedule_id}")
+async def delete_schedule(schedule_id: UUID, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+    sched_res = await db.execute(select(Schedule).where(Schedule.id == schedule_id, Schedule.user_id == user.id))
+    sched = sched_res.scalar_one_or_none()
+    if sched:
+        await db.delete(sched)
+        await db.commit()
+    return {"status": "deleted"}
+
+# ==================== 3. TASKS & NATURAL LANGUAGE INPUT ====================
+
+@app.get("/api/tasks", response_model=list[TaskResponse])
+async def list_tasks(db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+    result = await db.execute(select(Task).where(Task.user_id == user.id).order_by(Task.deadline))
+    return result.scalars().all()
+
+@app.post("/api/tasks", response_model=TaskResponse)
+async def create_task(payload: TaskCreate, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+    task = Task(
+        user_id=user.id,
+        title=payload.title,
+        description=payload.description,
+        priority=payload.priority,
+        estimated_hours=payload.estimated_hours,
+        deadline=payload.deadline.replace(tzinfo=None)
+    )
+    db.add(task)
+    await db.commit()
+    await db.refresh(task)
+    return task
+
+@app.delete("/api/tasks/{task_id}")
+async def delete_task(task_id: UUID, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+    res = await db.execute(select(Task).where(Task.id == task_id, Task.user_id == user.id))
+    task = res.scalar_one_or_none()
+    if task:
+        await db.delete(task)
+        await db.commit()
+    return {"status": "deleted"}
+
+@app.post("/api/ai/parse", response_model=NLPParsedOutput)
+async def ai_parse_input(
+    payload: NLPRequest,
+    user: User = Depends(get_current_user),
+    x_llm_api_key: str = Header(None),
+    x_llm_base_url: str = Header(None),
+    x_llm_model: str = Header(None)
+):
+    return await parse_natural_language_command(
+        payload.prompt,
+        api_key=x_llm_api_key,
+        base_url=x_llm_base_url,
+        model=x_llm_model
+    )
+
+# ==================== 4. SMART STUDY SESSION GENERATOR ====================
+
+@app.post("/api/study-plans/generate", response_model=StudyPlanResponse)
+async def generate_study_plan(
+    payload: StudyPlanGenerateRequest,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+    x_llm_api_key: str = Header(None),
+    x_llm_base_url: str = Header(None),
+    x_llm_model: str = Header(None)
+):
+    task_res = await db.execute(select(Task).where(Task.id == payload.task_id, Task.user_id == user.id))
+    task = task_res.scalar_one_or_none()
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+
+    sched_res = await db.execute(select(Schedule).where(Schedule.user_id == user.id))
+    existing_schedules = list(sched_res.scalars().all())
+
+    subtopics = await generate_subtopics_with_ai(
+        task.title,
+        task.description or "",
+        task.estimated_hours,
+        api_key=x_llm_api_key,
+        base_url=x_llm_base_url,
+        model=x_llm_model
+    )
+
+    allocated_slots = allocate_study_slots(existing_schedules, subtopics, task.deadline)
+
+    plan = StudyPlan(task_id=task.id, status="active")
+    db.add(plan)
+    await db.flush()
+
+    session_records = []
+    for sub, start_dt, end_dt in allocated_slots:
+        ss = StudySession(
+            plan_id=plan.id,
+            topic=sub.topic,
+            duration_minutes=sub.duration_minutes,
+            scheduled_start=start_dt,
+            completed=False
+        )
+        db.add(ss)
+        session_records.append(ss)
+
+        cal_block = Schedule(
+            user_id=user.id,
+            title=f"Study: {sub.topic}",
+            type="study",
+            start_time=start_dt,
+            end_time=end_dt
+        )
+        db.add(cal_block)
+
+    await db.commit()
+    for ss in session_records:
+        await db.refresh(ss)
+
+    return StudyPlanResponse(
+        id=plan.id,
+        task_id=task.id,
+        task_title=task.title,
+        generated_at=plan.generated_at,
+        status=plan.status,
+        sessions=[StudySessionResponse.model_validate(s) for s in session_records]
+    )
+
+@app.get("/api/study-plans", response_model=list[StudyPlanResponse])
+async def list_study_plans(db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+    tasks_res = await db.execute(select(Task).where(Task.user_id == user.id))
+    user_tasks = {t.id: t.title for t in tasks_res.scalars().all()}
+    if not user_tasks:
+        return []
+
+    plans_res = await db.execute(select(StudyPlan).where(StudyPlan.task_id.in_(user_tasks.keys())))
+    plans = plans_res.scalars().all()
+
+    response = []
+    for p in plans:
+        sess_res = await db.execute(
+            select(StudySession).where(StudySession.plan_id == p.id).order_by(StudySession.scheduled_start)
+        )
+        sessions = sess_res.scalars().all()
+        response.append(
+            StudyPlanResponse(
+                id=p.id,
+                task_id=p.task_id,
+                task_title=user_tasks.get(p.task_id, "Task"),
+                generated_at=p.generated_at,
+                status=p.status,
+                sessions=[StudySessionResponse.model_validate(s) for s in sessions]
+            )
+        )
+    return response
+
+@app.patch("/api/study-sessions/{session_id}/toggle", response_model=StudySessionResponse)
+async def toggle_study_session(
+    session_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user)
+):
+    stmt = (
+        select(StudySession)
+        .join(StudyPlan, StudySession.plan_id == StudyPlan.id)
+        .join(Task, StudyPlan.task_id == Task.id)
+        .where(StudySession.id == session_id, Task.user_id == user.id)
+    )
+    res = await db.execute(stmt)
+    sess = res.scalar_one_or_none()
+    if not sess:
+        raise HTTPException(status_code=404, detail="Study session not found")
+    sess.completed = not sess.completed
+    await db.commit()
+    await db.refresh(sess)
+    return sess
+
+# ==================== 5. WORKLOAD BALANCING MODULE ====================
+
+@app.get("/api/workload/summary", response_model=list[DailyLoadItem])
+async def get_workload_summary(db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+    res = await db.execute(select(Schedule).where(Schedule.user_id == user.id))
+    schedules = list(res.scalars().all())
+    return compute_daily_summary(schedules)
+
+@app.post("/api/workload/balance", response_model=WorkloadBalanceResponse)
+async def trigger_workload_balance(db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+    res = await db.execute(select(Schedule).where(Schedule.user_id == user.id))
+    schedules = list(res.scalars().all())
+
+    moved_count, logs = balance_weekly_workload(schedules, daily_max_hours=5.0)
+    await db.commit()
+
+    updated_summary = compute_daily_summary(schedules, daily_max_hours=5.0)
+    return WorkloadBalanceResponse(
+        moved_events_count=moved_count,
+        details=logs if logs else ["Workload is already balanced across the next 7 days."],
+        daily_summary=updated_summary
+    )
+
+# ==================== 6. SEMESTER PLANNER MODULE ====================
+
+@app.post("/api/semester-plans", response_model=SemesterPlanResponse)
+async def create_semester_plan(
+    payload: SemesterPlanCreate,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user)
+):
+    plan = SemesterPlan(
+        user_id=user.id,
+        semester_start=payload.semester_start.replace(tzinfo=None),
+        semester_end=payload.semester_end.replace(tzinfo=None)
+    )
+    db.add(plan)
+    await db.commit()
+    await db.refresh(plan)
+    return SemesterPlanResponse(
+        id=plan.id,
+        semester_start=plan.semester_start,
+        semester_end=plan.semester_end,
+        created_at=plan.created_at,
+        events=[],
+        high_risk_weeks=[]
+    )
+
+@app.get("/api/semester-plans", response_model=list[SemesterPlanResponse])
+async def get_semester_plans(db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+    plans_res = await db.execute(select(SemesterPlan).where(SemesterPlan.user_id == user.id))
+    plans = plans_res.scalars().all()
+
+    out = []
+    for p in plans:
+        ev_res = await db.execute(
+            select(SemesterEvent).where(SemesterEvent.semester_plan_id == p.id).order_by(SemesterEvent.date)
+        )
+        events = list(ev_res.scalars().all())
+        high_risk_weeks = evaluate_semester_risks(events)
+        await db.commit()
+
+        out.append(
+            SemesterPlanResponse(
+                id=p.id,
+                semester_start=p.semester_start,
+                semester_end=p.semester_end,
+                created_at=p.created_at,
+                events=[SemesterEventResponse.model_validate(e) for e in events],
+                high_risk_weeks=high_risk_weeks
+            )
+        )
+    return out
+
+@app.post("/api/semester-events", response_model=SemesterEventResponse)
+async def add_semester_event(
+    payload: SemesterEventCreate,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user)
+):
+    plan_res = await db.execute(
+        select(SemesterPlan).where(SemesterPlan.id == payload.semester_plan_id, SemesterPlan.user_id == user.id)
+    )
+    if not plan_res.scalar_one_or_none():
+        raise HTTPException(status_code=404, detail="Semester plan not found")
+
+    ev = SemesterEvent(
+        semester_plan_id=payload.semester_plan_id,
+        title=payload.title,
+        type=payload.type,
+        date=payload.date.replace(tzinfo=None),
+        risk_level="low"
+    )
+    db.add(ev)
+    await db.flush()
+
+    all_ev_res = await db.execute(
+        select(SemesterEvent).where(SemesterEvent.semester_plan_id == payload.semester_plan_id)
+    )
+    all_events = list(all_ev_res.scalars().all())
+    evaluate_semester_risks(all_events)
+
+    await db.commit()
+    await db.refresh(ev)
+    return ev
+
+@app.post("/api/semester-plans/{plan_id}/distribute")
+async def distribute_semester_load(
+    plan_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+    x_llm_api_key: str = Header(None),
+    x_llm_base_url: str = Header(None),
+    x_llm_model: str = Header(None)
+):
+    plan_res = await db.execute(
+        select(SemesterPlan).where(SemesterPlan.id == plan_id, SemesterPlan.user_id == user.id)
+    )
+    if not plan_res.scalar_one_or_none():
+        raise HTTPException(status_code=404, detail="Semester plan not found")
+
+    ev_res = await db.execute(
+        select(SemesterEvent).where(SemesterEvent.semester_plan_id == plan_id).order_by(SemesterEvent.date)
+    )
+    events = list(ev_res.scalars().all())
+    if not events:
+        raise HTTPException(status_code=400, detail="Add semester events first.")
+
+    sched_res = await db.execute(select(Schedule).where(Schedule.user_id == user.id))
+    existing_schedules = list(sched_res.scalars().all())
+
+    created_sessions = 0
+    for ev in events:
+        if ev.risk_level in ("high", "medium"):
+            subtopics = await generate_subtopics_with_ai(
+                ev.title,
+                f"Semester {ev.type} preparation",
+                3.0,
+                api_key=x_llm_api_key,
+                base_url=x_llm_base_url,
+                model=x_llm_model
+            )
+            allocated = allocate_study_slots(existing_schedules, subtopics, ev.date)
+            for sub, s_start, s_end in allocated:
+                new_block = Schedule(
+                    user_id=user.id,
+                    title=f"[Semester Prep] {sub.topic}",
+                    type="study",
+                    start_time=s_start,
+                    end_time=s_end
+                )
+                db.add(new_block)
+                existing_schedules.append(new_block)
+                created_sessions += 1
+
+    await db.commit()
+    return {"message": f"Pre-emptively distributed {created_sessions} study sessions across free calendar slots."}
+
+@app.post("/api/ai/test")
+async def test_ai_connection(
+    x_llm_api_key: str = Header(None),
+    x_llm_base_url: str = Header(None),
+    x_llm_model: str = Header(None)
+):
+    try:
+        # If no custom API key or URL is provided, test local Ollama
+        if not x_llm_api_key and not x_llm_base_url and settings.LLM_PROVIDER == "ollama":
+            async with httpx.AsyncClient(timeout=10.0, trust_env=False) as client:
+                res = await client.get(f"{settings.OLLAMA_BASE_URL}/api/tags")
+                if res.status_code == 200:
+                    return {"status": "success", "message": f"Connected to local Ollama ({settings.OLLAMA_MODEL})"}
+                return {"status": "error", "message": f"Ollama returned status {res.status_code}"}
+
+        base_url = validate_base_url(x_llm_base_url or settings.CLOUD_BASE_URL)
+        api_key = x_llm_api_key or settings.CLOUD_API_KEY
+        model = x_llm_model or settings.CLOUD_MODEL
+
+        async with httpx.AsyncClient(timeout=15.0, trust_env=False) as client:
+            res = await client.post(
+                f"{base_url}/chat/completions",
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "HTTP-Referer": "http://localhost:5173",
+                    "X-Title": "Thesis App"
+                },
+                json={
+                    "model": model,
+                    "messages": [{"role": "user", "content": "Reply with exactly one word: CONNECTED"}],
+                    "max_tokens": 50
+                }
+            )
+            if res.status_code == 200:
+                data = res.json()
+                content = data["choices"][0]["message"].get("content")
+                reply = content.strip() if content else "(Model returned empty response)"
+                return {"status": "success", "message": f"Connection successful! AI replied: '{reply}'"}
+            else:
+                return {"status": "error", "message": f"API Error {res.status_code}: {res.text}"}
+    except Exception as e:
+        return {"status": "error", "message": f"Connection failed: {str(e)}"}
+
+@app.delete("/api/semester-events/{event_id}")
+async def delete_semester_event(
+    event_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user)
+):
+    res = await db.execute(
+        select(SemesterEvent).join(SemesterPlan).where(
+            SemesterEvent.id == event_id,
+            SemesterPlan.user_id == user.id
+        )
+    )
+    ev = res.scalar_one_or_none()
+    if ev:
+        await db.delete(ev)
+        await db.commit()
+    return {"status": "deleted"}
+
+@app.delete("/api/semester-plans/{plan_id}")
+async def delete_semester_plan(
+    plan_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user)
+):
+    res = await db.execute(
+        select(SemesterPlan).where(SemesterPlan.id == plan_id, SemesterPlan.user_id == user.id)
+    )
+    plan = res.scalar_one_or_none()
+    if plan:
+        await db.delete(plan)
+        await db.commit()
+    return {"status": "deleted"}
+
+=== FILE: backend/app/models.py ===
+import uuid
+from datetime import datetime
+from sqlalchemy import Column, String, Integer, Float, Boolean, DateTime, ForeignKey, JSON, Index
+from sqlalchemy.dialects.postgresql import UUID
+from app.database import Base
+
+class User(Base):
+    __tablename__ = "users"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    name = Column(String(100), nullable=False)
+    email = Column(String(255), unique=True, nullable=False, index=True)
+    password_hash = Column(String(255), nullable=False)
+    preferences = Column(JSON, default={
+        "study_day_start": 8,
+        "study_day_end": 22
+    })
+
+class Task(Base):
+    __tablename__ = "tasks"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    title = Column(String(255), nullable=False)
+    description = Column(String, nullable=True)
+    priority = Column(String(20), default="medium")  # low, medium, high
+    estimated_hours = Column(Float, default=1.0)
+    deadline = Column(DateTime, nullable=False, index=True)
+
+class Schedule(Base):
+    __tablename__ = "schedules"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    title = Column(String(255), nullable=False)
+    type = Column(String(50), default="event")  # class, exam, event, study
+    start_time = Column(DateTime, nullable=False, index=True)
+    end_time = Column(DateTime, nullable=False, index=True)
+
+    __table_args__ = (
+        Index("idx_user_schedule_window", "user_id", "start_time", "end_time"),
+    )
+
+class StudyPlan(Base):
+    __tablename__ = "study_plans"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    task_id = Column(UUID(as_uuid=True), ForeignKey("tasks.id", ondelete="CASCADE"), nullable=False)
+    generated_at = Column(DateTime, default=datetime.utcnow)
+    status = Column(String(50), default="active")
+
+class StudySession(Base):
+    __tablename__ = "study_sessions"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    plan_id = Column(UUID(as_uuid=True), ForeignKey("study_plans.id", ondelete="CASCADE"), nullable=False)
+    topic = Column(String(255), nullable=False)
+    duration_minutes = Column(Integer, nullable=False)
+    scheduled_start = Column(DateTime, nullable=False, index=True)
+    completed = Column(Boolean, default=False)
+
+class SemesterPlan(Base):
+    __tablename__ = "semester_plans"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    semester_start = Column(DateTime, nullable=False)
+    semester_end = Column(DateTime, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+class SemesterEvent(Base):
+    __tablename__ = "semester_events"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    semester_plan_id = Column(UUID(as_uuid=True), ForeignKey("semester_plans.id", ondelete="CASCADE"), nullable=False)
+    title = Column(String(255), nullable=False)
+    type = Column(String(50), nullable=False)
+    date = Column(DateTime, nullable=False)
+    risk_level = Column(String(20), default="low")
+
+class Conflict(Base):
+    __tablename__ = "conflicts"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    session_a_id = Column(UUID(as_uuid=True), nullable=False)
+    session_b_id = Column(UUID(as_uuid=True), nullable=False)
+    resolved = Column(Boolean, default=False)
+
+=== FILE: backend/app/schemas.py ===
+from pydantic import BaseModel, Field
+from typing import Optional, List
+from datetime import datetime
+from uuid import UUID
+
+# --- Auth Schemas ---
+class UserRegister(BaseModel):
+    name: str
+    email: str
+    password: str
+
+class UserLogin(BaseModel):
+    email: str
+    password: str
+
+class TokenResponse(BaseModel):
+    access_token: str
+    token_type: str
+    user: dict
+
+# --- Schedule & Conflict Schemas ---
+class ScheduleCreate(BaseModel):
+    title: str
+    type: str = Field(default="event", pattern="^(class|exam|event|study)$")
+    start_time: datetime
+    end_time: datetime
+    force: bool = False
+
+class ScheduleUpdate(BaseModel):
+    start_time: datetime
+    end_time: datetime
+    force: bool = False
+
+class ScheduleResponse(BaseModel):
+    id: UUID
+    title: str
+    type: str
+    start_time: datetime
+    end_time: datetime
+
+    class Config:
+        from_attributes = True
+
+class ResolutionSlot(BaseModel):
+    start_time: datetime
+    end_time: datetime
+    label: str
+
+class ConflictAlert(BaseModel):
+    message: str
+    conflicting_events: List[ScheduleResponse]
+    suggested_resolutions: List[ResolutionSlot]
+
+# --- Task Schemas ---
+class TaskCreate(BaseModel):
+    title: str
+    description: Optional[str] = None
+    priority: str = Field(default="medium", pattern="^(low|medium|high)$")
+    estimated_hours: float = 2.0
+    deadline: datetime
+
+class TaskResponse(BaseModel):
+    id: UUID
+    title: str
+    description: Optional[str]
+    priority: str
+    estimated_hours: float
+    deadline: datetime
+
+    class Config:
+        from_attributes = True
+
+# --- Natural Language Input Schemas ---
+class NLPRequest(BaseModel):
+    prompt: str
+
+class NLPParsedOutput(BaseModel):
+    intent_type: str = Field(description="Either 'schedule' for a specific time block or 'task' for a deadline item")
+    title: str = Field(description="Concise title of the class, exam, study block, or task")
+    event_type: str = Field(default="study", description="One of: class, exam, event, study")
+    priority: str = Field(default="medium", description="One of: low, medium, high")
+    start_time: str = Field(description="ISO 8601 start datetime YYYY-MM-DDTHH:MM:SS")
+    end_time: str = Field(description="ISO 8601 end datetime YYYY-MM-DDTHH:MM:SS")
+    estimated_hours: float = Field(default=1.0, description="Duration in hours")
+
+# --- Smart Study Session Generator Schemas ---
+class SubtopicItem(BaseModel):
+    topic: str = Field(description="Specific subtopic or chapter to study")
+    duration_minutes: int = Field(description="Recommended study session length in minutes, between 30 and 120")
+
+class LLMStudyBreakdown(BaseModel):
+    subtopics: List[SubtopicItem]
+
+class StudyPlanGenerateRequest(BaseModel):
+    task_id: UUID
+
+class StudySessionResponse(BaseModel):
+    id: UUID
+    plan_id: UUID
+    topic: str
+    duration_minutes: int
+    scheduled_start: datetime
+    completed: bool
+
+    class Config:
+        from_attributes = True
+
+class StudyPlanResponse(BaseModel):
+    id: UUID
+    task_id: UUID
+    task_title: str
+    generated_at: datetime
+    status: str
+    sessions: List[StudySessionResponse]
+
+# --- Workload Balancing Schemas ---
+class DailyLoadItem(BaseModel):
+    date: str
+    total_hours: float
+    event_count: int
+    overloaded: bool
+
+class WorkloadBalanceResponse(BaseModel):
+    moved_events_count: int
+    details: List[str]
+    daily_summary: List[DailyLoadItem]
+
+# --- Semester Planner Schemas ---
+class SemesterPlanCreate(BaseModel):
+    semester_start: datetime
+    semester_end: datetime
+
+class SemesterEventCreate(BaseModel):
+    semester_plan_id: UUID
+    title: str
+    type: str = Field(default="exam", description="exam, midterm, project, or deadline")
+    date: datetime
+
+class SemesterEventResponse(BaseModel):
+    id: UUID
+    semester_plan_id: UUID
+    title: str
+    type: str
+    date: datetime
+    risk_level: str
+
+    class Config:
+        from_attributes = True
+
+class SemesterPlanResponse(BaseModel):
+    id: UUID
+    semester_start: datetime
+    semester_end: datetime
+    created_at: datetime
+    events: List[SemesterEventResponse]
+    high_risk_weeks: List[str]
+
+=== FILE: backend/app/services/__init__.py ===
+# services package
+
+=== FILE: backend/app/services/ai_nlp.py ===
+import httpx
+from datetime import datetime, timedelta
+from app.config import settings
+from app.schemas import NLPParsedOutput
+
+def clean_json_text(text: str) -> str:
+    text = text.strip()
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end != -1 and end > start:
+        return text[start : end + 1]
+    return text
+
+def validate_base_url(url: str) -> str:
+    cleaned = url.strip().rstrip("/")
+    if not (cleaned.startswith("http://") or cleaned.startswith("https://")):
+        raise ValueError("Base URL must start with http:// or https://")
+    return cleaned
+
+async def parse_natural_language_command(
+    user_prompt: str,
+    api_key: str = None,
+    base_url: str = None,
+    model: str = None
+) -> NLPParsedOutput:
+    now = datetime.now().replace(second=0, microsecond=0)
+
+    system_prompt = (
+        f"You are a calendar scheduling parser. Current reference time is {now.isoformat()} ({now.strftime('%A')}). "
+        "Convert the user's natural language command into a JSON object with EXACTLY these keys:\n"
+        "- intent_type: 'schedule' or 'task'\n"
+        "- title: a concise string (e.g., 'Database Study')\n"
+        "- event_type: 'class', 'exam', 'event', or 'study'\n"
+        "- priority: 'low', 'medium', or 'high'\n"
+        "- start_time: ISO 8601 string (YYYY-MM-DDTHH:MM:SS)\n"
+        "- end_time: ISO 8601 string (YYYY-MM-DDTHH:MM:SS)\n"
+        "- estimated_hours: float (e.g., 2.0)\n"
+        "Calculate exact dates relative to the reference time. "
+        "CRITICAL: Return ONLY raw JSON. Do NOT wrap it in markdown or add conversational text."
+    )
+
+    schema = NLPParsedOutput.model_json_schema()
+
+    use_cloud = bool(api_key) or settings.LLM_PROVIDER != "ollama"
+    active_key = api_key or settings.CLOUD_API_KEY
+    active_base = validate_base_url(base_url or settings.CLOUD_BASE_URL)
+    active_model = model or settings.CLOUD_MODEL
+
+    try:
+        if not use_cloud:
+            async with httpx.AsyncClient(timeout=30.0, trust_env=False) as client:
+                response = await client.post(
+                    f"{settings.OLLAMA_BASE_URL}/api/chat",
+                    json={
+                        "model": settings.OLLAMA_MODEL,
+                        "messages": [
+                            {"role": "system", "content": system_prompt},
+                            {"role": "user", "content": user_prompt}
+                        ],
+                        "format": schema,
+                        "stream": False,
+                        "options": {"temperature": 0.1}
+                    }
+                )
+                response.raise_for_status()
+                raw_json = response.json()["message"]["content"]
+                return NLPParsedOutput.model_validate_json(clean_json_text(raw_json))
+        else:
+            async with httpx.AsyncClient(timeout=30.0, trust_env=False) as client:
+                response = await client.post(
+                    f"{active_base}/chat/completions",
+                    headers={
+                        "Authorization": f"Bearer {active_key}",
+                        "HTTP-Referer": "http://localhost:5173",
+                        "X-Title": "Thesis App"
+                    },
+                    json={
+                        "model": active_model,
+                        "messages": [
+                            {"role": "system", "content": system_prompt},
+                            {"role": "user", "content": user_prompt}
+                        ],
+                        "temperature": 0.1
+                    }
+                )
+                response.raise_for_status()
+                raw_json = response.json()["choices"][0]["message"]["content"]
+                return NLPParsedOutput.model_validate_json(clean_json_text(raw_json))
+
+    except Exception as e:
+        print(f"!!! NLP LLM API Error: {e}")
+
+        fallback_start = (now + timedelta(hours=1)).replace(minute=0)
+        fallback_end = fallback_start + timedelta(hours=2)
+        return NLPParsedOutput(
+            intent_type="schedule",
+            title=f"{user_prompt} (Offline Fallback)",
+            event_type="study",
+            priority="medium",
+            start_time=fallback_start.isoformat(),
+            end_time=fallback_end.isoformat(),
+            estimated_hours=2.0
+        )
+
+=== FILE: backend/app/services/conflict_detector.py ===
+from datetime import datetime, timedelta
+from typing import List
+from app.models import Schedule
+from app.schemas import ResolutionSlot
+
+def find_overlapping_schedules(
+    existing_schedules: List[Schedule],
+    candidate_start: datetime,
+    candidate_end: datetime,
+    exclude_id=None
+) -> List[Schedule]:
+    """
+    Deterministic interval overlap check:
+    Two events A and B overlap iff Start_A < End_B and End_A > Start_B.
+    """
+    overlaps = []
+    for sched in existing_schedules:
+        if exclude_id and sched.id == exclude_id:
+            continue
+        if sched.start_time < candidate_end and sched.end_time > candidate_start:
+            overlaps.append(sched)
+    return overlaps
+
+def suggest_resolution_slots(
+    existing_schedules: List[Schedule],
+    desired_start: datetime,
+    desired_end: datetime,
+    max_suggestions: int = 3
+) -> List[ResolutionSlot]:
+    """
+    Scans forward in 30-minute increments within waking hours (08:00 - 21:00)
+    to suggest conflict-free alternative time slots of the exact same duration.
+    """
+    duration = desired_end - desired_start
+    suggestions: List[ResolutionSlot] = []
+    cursor = desired_start + timedelta(minutes=30)
+    search_limit = desired_start + timedelta(days=5)
+
+    while cursor < search_limit and len(suggestions) < max_suggestions:
+        # Keep suggestions inside normal study hours (08:00 to 21:00)
+        if 8 <= cursor.hour < 21 and (cursor + duration).hour <= 22:
+            candidate_end = cursor + duration
+            conflicts = find_overlapping_schedules(existing_schedules, cursor, candidate_end)
+            if not conflicts:
+                suggestions.append(
+                    ResolutionSlot(
+                        start_time=cursor,
+                        end_time=candidate_end,
+                        label=f"{cursor.strftime('%a %b %d, %H:%M')} - {candidate_end.strftime('%H:%M')}"
+                    )
+                )
+                cursor = candidate_end  # Jump past this suggested block
+                continue
+        cursor += timedelta(minutes=30)
+
+    return suggestions
+
+=== FILE: backend/app/services/study_planner.py ===
+import httpx
+from datetime import datetime, timedelta, time
+from typing import List, Tuple
+from app.config import settings
+from app.models import Schedule, Task, SemesterEvent
+from app.schemas import LLMStudyBreakdown, SubtopicItem, DailyLoadItem
+from app.services.conflict_detector import find_overlapping_schedules
+from app.services.ai_nlp import clean_json_text, validate_base_url
+
+async def generate_subtopics_with_ai(
+    task_title: str,
+    description: str,
+    total_hours: float,
+    api_key: str = None,
+    base_url: str = None,
+    model: str = None
+) -> List[SubtopicItem]:
+    total_minutes = max(60, int(total_hours * 60))
+
+    system_prompt = (
+        "You are an academic study planner. Break the given exam or course task into sequential, "
+        f"concrete study subtopics whose durations sum to approximately {total_minutes} minutes. "
+        "Each session must be between 45 and 90 minutes.\n"
+        "Return a JSON object with exactly one key: 'subtopics'.\n"
+        "'subtopics' must be a list of objects, where each object has exactly two keys:\n"
+        "- topic: string\n"
+        "- duration_minutes: integer\n"
+        "CRITICAL: Return ONLY raw JSON. Do NOT wrap it in markdown."
+    )
+
+    user_prompt = f"Subject/Task: {task_title}\nDetails: {description or 'General exam preparation'}\nTotal study time: {total_minutes} minutes"
+    schema = LLMStudyBreakdown.model_json_schema()
+
+    use_cloud = bool(api_key) or settings.LLM_PROVIDER != "ollama"
+    active_key = api_key or settings.CLOUD_API_KEY
+    active_base = validate_base_url(base_url or settings.CLOUD_BASE_URL)
+    active_model = model or settings.CLOUD_MODEL
+
+    try:
+        if not use_cloud:
+            async with httpx.AsyncClient(timeout=30.0, trust_env=False) as client:
+                res = await client.post(
+                    f"{settings.OLLAMA_BASE_URL}/api/chat",
+                    json={
+                        "model": settings.OLLAMA_MODEL,
+                        "messages": [
+                            {"role": "system", "content": system_prompt},
+                            {"role": "user", "content": user_prompt}
+                        ],
+                        "format": schema,
+                        "stream": False,
+                        "options": {"temperature": 0.2}
+                    }
+                )
+                res.raise_for_status()
+                raw_json = res.json()["message"]["content"]
+                parsed = LLMStudyBreakdown.model_validate_json(clean_json_text(raw_json))
+                if parsed.subtopics:
+                    return parsed.subtopics
+        else:
+            async with httpx.AsyncClient(timeout=30.0, trust_env=False) as client:
+                res = await client.post(
+                    f"{active_base}/chat/completions",
+                    headers={
+                        "Authorization": f"Bearer {active_key}",
+                        "HTTP-Referer": "http://localhost:5173",
+                        "X-Title": "Thesis App"
+                    },
+                    json={
+                        "model": active_model,
+                        "messages": [
+                            {"role": "system", "content": system_prompt},
+                            {"role": "user", "content": user_prompt}
+                        ],
+                        "temperature": 0.2
+                    }
+                )
+                res.raise_for_status()
+                raw_json = res.json()["choices"][0]["message"]["content"]
+                parsed = LLMStudyBreakdown.model_validate_json(clean_json_text(raw_json))
+                if parsed.subtopics:
+                    return parsed.subtopics
+    except Exception as e:
+        print(f"!!! Study Planner LLM API Error: {e}")
+
+    num_sessions = max(2, round(total_minutes / 60))
+    per_session = max(45, total_minutes // num_sessions)
+    phases = ["Core Concepts & Theory", "Problem Solving & Practice", "Past Papers & Edge Cases", "Final Active Recall Review"]
+    return [
+        SubtopicItem(
+            topic=f"{task_title} - Part {i+1}: {phases[i % len(phases)]}",
+            duration_minutes=per_session
+        )
+        for i in range(num_sessions)
+    ]
+
+def allocate_study_slots(
+    existing_schedules: List[Schedule],
+    subtopics: List[SubtopicItem],
+    deadline: datetime
+) -> List[Tuple[SubtopicItem, datetime, datetime]]:
+    now = datetime.now().replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
+    cursor_day = now.date()
+    end_day = max(cursor_day + timedelta(days=1), deadline.date())
+
+    simulated_schedules = list(existing_schedules)
+    allocated: List[Tuple[SubtopicItem, datetime, datetime]] = []
+
+    for sub in subtopics:
+        duration = timedelta(minutes=sub.duration_minutes)
+        placed = False
+        day = cursor_day
+
+        while day <= end_day and not placed:
+            slot_start = datetime.combine(day, time(9, 0))
+            if slot_start < now:
+                slot_start = now
+
+            day_limit = datetime.combine(day, time(21, 0))
+
+            sessions_on_day = sum(1 for _, s_start, _ in allocated if s_start.date() == day)
+            if sessions_on_day < 2:
+                while slot_start + duration <= day_limit:
+                    slot_end = slot_start + duration
+                    conflicts = find_overlapping_schedules(simulated_schedules, slot_start, slot_end)
+                    if not conflicts:
+                        allocated.append((sub, slot_start, slot_end))
+                        simulated_schedules.append(
+                            Schedule(
+                                title=f"Study: {sub.topic}",
+                                type="study",
+                                start_time=slot_start,
+                                end_time=slot_end
+                            )
+                        )
+                        placed = True
+                        break
+                    slot_start += timedelta(minutes=30)
+
+            day += timedelta(days=1)
+
+        if not placed:
+            fallback_start = datetime.combine(end_day, time(18, 0)) + timedelta(days=len(allocated))
+            allocated.append((sub, fallback_start, fallback_start + duration))
+
+    return allocated
+
+def balance_weekly_workload(
+    existing_schedules: List[Schedule],
+    daily_max_hours: float = 5.0
+) -> Tuple[int, List[str]]:
+    today = datetime.now().date()
+    week_days = [today + timedelta(days=i) for i in range(7)]
+
+    def get_day_hours(d):
+        total_sec = sum(
+            (s.end_time - s.start_time).total_seconds()
+            for s in existing_schedules
+            if s.start_time.date() == d
+        )
+        return total_sec / 3600.0
+
+    moved_count = 0
+    logs: List[str] = []
+
+    for d in week_days:
+        while get_day_hours(d) > daily_max_hours:
+            flexible = [
+                s for s in existing_schedules
+                if s.start_time.date() == d and s.type in ("study", "event")
+            ]
+            if not flexible:
+                break
+
+            item_to_move = flexible[-1]
+            duration = item_to_move.end_time - item_to_move.start_time
+
+            candidate_days = sorted(
+                [cd for cd in week_days if cd != d],
+                key=lambda x: get_day_hours(x)
+            )
+
+            relocated = False
+            for target_day in candidate_days:
+                if get_day_hours(target_day) + (duration.total_seconds() / 3600.0) > daily_max_hours:
+                    continue
+
+                cursor = datetime.combine(target_day, time(9, 0))
+                day_end = datetime.combine(target_day, time(21, 0))
+                while cursor + duration <= day_end:
+                    conflicts = find_overlapping_schedules(
+                        existing_schedules, cursor, cursor + duration, exclude_id=item_to_move.id
+                    )
+                    if not conflicts:
+                        old_date_str = item_to_move.start_time.strftime("%a %b %d")
+                        new_date_str = cursor.strftime("%a %b %d %H:%M")
+                        item_to_move.start_time = cursor
+                        item_to_move.end_time = cursor + duration
+                        moved_count += 1
+                        logs.append(f"Moved '{item_to_move.title}' from overloaded {old_date_str} to {new_date_str}")
+                        relocated = True
+                        break
+                    cursor += timedelta(minutes=30)
+
+                if relocated:
+                    break
+
+            if not relocated:
+                break
+
+    return moved_count, logs
+
+def compute_daily_summary(existing_schedules: List[Schedule], daily_max_hours: float = 5.0) -> List[DailyLoadItem]:
+    today = datetime.now().date()
+    summary: List[DailyLoadItem] = []
+    for i in range(7):
+        d = today + timedelta(days=i)
+        day_events = [s for s in existing_schedules if s.start_time.date() == d]
+        hours = round(sum((s.end_time - s.start_time).total_seconds() for s in day_events) / 3600.0, 2)
+        summary.append(
+            DailyLoadItem(
+                date=d.strftime("%a, %b %d"),
+                total_hours=hours,
+                event_count=len(day_events),
+                overloaded=hours > daily_max_hours
+            )
+        )
+    return summary
+
+def evaluate_semester_risks(events: List[SemesterEvent]) -> List[str]:
+    week_Map = {}
+    for ev in events:
+        iso_year, iso_week, _ = ev.date.isocalendar()
+        key = f"{iso_year}-W{iso_week:02d}"
+        week_Map.setdefault(key, []).append(ev)
+
+    high_risk_weeks = []
+    for week_key, ev_list in week_Map.items():
+        if len(ev_list) >= 2:
+            for ev in ev_list:
+                ev.risk_level = "high"
+            monday = datetime.fromisocalendar(int(week_key[:4]), int(week_key[-2:]), 1)
+            high_risk_weeks.append(
+                f"Week of {monday.strftime('%b %d, %Y')} ({len(ev_list)} overlapping exams/deadlines)"
+            )
+        else:
+            ev_list[0].risk_level = "medium" if ev_list[0].type in ("exam", "midterm") else "low"
+
+    return high_risk_weeks
+
+=== FILE: backend/requirements.txt ===
+fastapi==0.115.0
+uvicorn[standard]==0.30.6
+sqlalchemy[asyncio]==2.0.35
+asyncpg==0.29.0
+pydantic==2.9.2
+pydantic-settings==2.5.2
+python-jose[cryptography]==3.3.0
+passlib[bcrypt]==1.7.4
+bcrypt==4.0.1
+httpx==0.27.2
+python-multipart==0.0.12
+
+=== FILE: backend/tests/test_engine.py ===
+from datetime import datetime
+from app.models import Schedule
+from app.services.conflict_detector import find_overlapping_schedules, suggest_resolution_slots
+from app.services.study_planner import balance_weekly_workload
+
+def test_conflict_detection_identifies_overlap():
+    existing = [
+        Schedule(
+            id="1",
+            title="Algorithms Lecture",
+            type="class",
+            start_time=datetime(2026, 11, 10, 10, 0),
+            end_time=datetime(2026, 11, 10, 12, 0),
+        )
+    ]
+    overlaps = find_overlapping_schedules(
+        existing,
+        datetime(2026, 11, 10, 11, 0),
+        datetime(2026, 11, 10, 13, 0),
+    )
+    assert len(overlaps) == 1
+    assert overlaps[0].title == "Algorithms Lecture"
+
+def test_resolution_suggestions_are_conflict_free():
+    existing = [
+        Schedule(
+            id="1",
+            title="Algorithms Lecture",
+            type="class",
+            start_time=datetime(2026, 11, 10, 10, 0),
+            end_time=datetime(2026, 11, 10, 12, 0),
+        )
+    ]
+    suggestions = suggest_resolution_slots(
+        existing,
+        datetime(2026, 11, 10, 10, 0),
+        datetime(2026, 11, 10, 12, 0),
+    )
+    assert len(suggestions) == 3
+    assert suggestions[0].start_time >= datetime(2026, 11, 10, 12, 0)
+
+=== FILE: docker-compose.yml ===
+version: "3.9"
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: schedule_ai_db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: thesis_user
+      POSTGRES_PASSWORD: thesis_password
+      POSTGRES_DB: schedule_ai
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+
+volumes:
+  pgdata:
+
+=== FILE: frontend/package.json ===
+{
+  "name": "frontend",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc -b && vite build",
+    "lint": "eslint .",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "@fullcalendar/daygrid": "^6.1.22",
+    "@fullcalendar/interaction": "^6.1.22",
+    "@fullcalendar/react": "^6.1.22",
+    "@fullcalendar/timegrid": "^6.1.22",
+    "lucide-react": "^1.69.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@types/node": "^24.19.2",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.1.2",
+    "eslint": "^10.14.0",
+    "eslint-plugin-react-hooks": "^7.1.1",
+    "eslint-plugin-react-refresh": "^0.5.7",
+    "globals": "^17.13.0",
+    "typescript": "~6.0.3",
+    "typescript-eslint": "^8.72.1",
+    "vite": "^8.3.6"
+  }
+}
+
+=== FILE: frontend/src/App.tsx ===
+import React, { useEffect, useState } from "react";
+import FullCalendar from "@fullcalendar/react";
+import dayGridPlugin from "@fullcalendar/daygrid";
+import timeGridPlugin from "@fullcalendar/timegrid";
+import interactionPlugin from "@fullcalendar/interaction";
+import type {
+  ScheduleItem,
+  ConflictAlert,
+  NLPParsedOutput,
+  TaskItem,
+  StudyPlanItem,
+  DailyLoadItem,
+  SemesterPlanItem,
+} from "./api";
+
+const API_BASE = "http://localhost:8000/api";
+
+const TYPE_COLORS: Record<string, string> = {
+  class: "#2563eb",
+  exam: "#dc2626",
+  study: "#16a34a",
+  event: "#7c3aed",
+};
+
+const pad = (n: number) => String(n).padStart(2, "0");
+const toLocal = (d: Date) =>
+  `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}:00`;
+
+const inputStyle = {
+  padding: "10px 14px",
+  borderRadius: "6px",
+  border: "1px solid #cbd5e1",
+  color: "#0f172a",
+  backgroundColor: "#ffffff",
+  width: "100%",
+  boxSizing: "border-box" as const,
+  fontSize: "14px",
+};
+
+export default function App() {
+  const [activeTab, setActiveTab] = useState<"calendar" | "study" | "workload" | "semester">("calendar");
+
+  // JWT Auth State
+  const [token, setToken] = useState<string | null>(localStorage.getItem("jwt_token"));
+  const [userName, setUserName] = useState<string>(localStorage.getItem("user_name") || "Demo Student");
+  const [showAuthModal, setShowAuthModal] = useState(false);
+  const [isRegister, setIsRegister] = useState(false);
+  const [authName, setAuthName] = useState("");
+  const [authEmail, setAuthEmail] = useState("");
+  const [authPassword, setAuthPassword] = useState("");
+
+  // AI Settings State
+  const [showSettingsModal, setShowSettingsModal] = useState(false);
+  const [apiBaseUrl, setApiBaseUrl] = useState(localStorage.getItem("llm_base_url") || "");
+  const [apiKey, setApiKey] = useState(localStorage.getItem("llm_api_key") || "");
+  const [apiModel, setApiModel] = useState(localStorage.getItem("llm_model") || "");
+  const [testStatus, setTestStatus] = useState<{ type: "success" | "error" | "loading"; msg: string } | null>(null);
+
+  // Core Data State
+  const [schedules, setSchedules] = useState<ScheduleItem[]>([]);
+  const [tasks, setTasks] = useState<TaskItem[]>([]);
+  const [studyPlans, setStudyPlans] = useState<StudyPlanItem[]>([]);
+  const [dailyLoad, setDailyLoad] = useState<DailyLoadItem[]>([]);
+  const [balanceLogs, setBalanceLogs] = useState<string[]>([]);
+  const [semesterPlans, setSemesterPlans] = useState<SemesterPlanItem[]>([]);
+
+  // NLP & Conflict State (Fixed the "| null" syntax)
+  const [nlpInput, setNlpInput] = useState("");
+  const [nlpLoading, setNlpLoading] = useState(false);
+  const [parsedPreview, setParsedPreview] = useState<NLPParsedOutput | null>(null);
+  const [conflict, setConflict] = useState<ConflictAlert | null>(null);
+  const [pendingEvent, setPendingEvent] = useState<{
+    id?: string;
+    title: string;
+    type: string;
+    start_time: string;
+    end_time: string;
+  } | null>(null);
+
+  // Manual Schedule Form
+  const [title, setTitle] = useState("");
+  const [type, setType] = useState<"class" | "exam" | "event" | "study">("study");
+  const [startTime, setStartTime] = useState("");
+  const [endTime, setEndTime] = useState("");
+
+  // Task Form
+  const [taskTitle, setTaskTitle] = useState("");
+  const [taskDesc, setTaskDesc] = useState("");
+  const [taskPriority, setTaskPriority] = useState<"low" | "medium" | "high">("high");
+  const [taskHours, setTaskHours] = useState(4);
+  const [taskDeadline, setTaskDeadline] = useState("");
+  const [generatingTaskId, setGeneratingTaskId] = useState<string | null>(null);
+
+  // Semester Form
+  const [semStart, setSemStart] = useState("2026-09-01T08:00");
+  const [semEnd, setSemEnd] = useState("2026-12-20T18:00");
+  const [semEventTitle, setSemEventTitle] = useState("");
+  const [semEventType, setSemEventType] = useState("exam");
+  const [semEventDate, setSemEventDate] = useState("");
+  const [semStatusMsg, setSemStatusMsg] = useState("");
+
+  const authHeaders = () => {
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    if (token) headers["Authorization"] = `Bearer ${token}`;
+    if (apiKey.trim()) {
+      headers["X-LLM-Api-Key"] = apiKey.trim();
+      headers["X-LLM-Base-Url"] = apiBaseUrl.trim();
+      headers["X-LLM-Model"] = apiModel.trim();
+    }
+    return headers;
+  };
+
+  const refreshAll = async () => {
+    const [sRes, tRes, spRes, wRes, semRes] = await Promise.all([
+      fetch(`${API_BASE}/schedules`, { headers: authHeaders() }),
+      fetch(`${API_BASE}/tasks`, { headers: authHeaders() }),
+      fetch(`${API_BASE}/study-plans`, { headers: authHeaders() }),
+      fetch(`${API_BASE}/workload/summary`, { headers: authHeaders() }),
+      fetch(`${API_BASE}/semester-plans`, { headers: authHeaders() }),
+    ]);
+    if (sRes.ok) setSchedules(await sRes.json());
+    if (tRes.ok) setTasks(await tRes.json());
+    if (spRes.ok) setStudyPlans(await spRes.json());
+    if (wRes.ok) setDailyLoad(await wRes.json());
+    if (semRes.ok) setSemesterPlans(await semRes.json());
+  };
+
+  useEffect(() => {
+    refreshAll();
+  }, [token]);
+
+  const handleAuthSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const endpoint = isRegister ? "/auth/register" : "/auth/login";
+    const body = isRegister
+      ? { name: authName, email: authEmail, password: authPassword }
+      : { email: authEmail, password: authPassword };
+
+    const res = await fetch(`${API_BASE}${endpoint}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+
+    if (res.ok) {
+      const data = await res.json();
+      localStorage.setItem("jwt_token", data.access_token);
+      localStorage.setItem("user_name", data.user.name);
+      setToken(data.access_token);
+      setUserName(data.user.name);
+      setShowAuthModal(false);
+    } else {
+      alert("Authentication failed. Check credentials.");
+    }
+  };
+
+  const handleLogout = () => {
+    localStorage.removeItem("jwt_token");
+    localStorage.removeItem("user_name");
+    setToken(null);
+    setUserName("Demo Student");
+    window.location.reload();
+  };
+
+  const saveSettings = () => {
+    localStorage.setItem("llm_base_url", apiBaseUrl);
+    localStorage.setItem("llm_api_key", apiKey);
+    localStorage.setItem("llm_model", apiModel);
+    setShowSettingsModal(false);
+  };
+
+  const handleTestConnection = async () => {
+    setTestStatus({ type: "loading", msg: "Testing connection..." });
+    try {
+      const res = await fetch(`${API_BASE}/ai/test`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-LLM-Api-Key": apiKey,
+          "X-LLM-Base-Url": apiBaseUrl,
+          "X-LLM-Model": apiModel,
+        },
+      });
+      const data = await res.json();
+      if (data.status === "success") {
+        setTestStatus({ type: "success", msg: data.message });
+      } else {
+        setTestStatus({ type: "error", msg: data.message });
+      }
+    } catch {
+      setTestStatus({ type: "error", msg: "Failed to reach the backend server." });
+    }
+  };
+
+  const submitSchedule = async (
+    payload: { id?: string; title: string; type: string; start_time: string; end_time: string },
+    force = false
+  ) => {
+    const isMove = Boolean(payload.id);
+    const url = isMove ? `${API_BASE}/schedules/${payload.id}` : `${API_BASE}/schedules`;
+    const method = isMove ? "PATCH" : "POST";
+    const body = isMove
+      ? { start_time: payload.start_time, end_time: payload.end_time, force }
+      : { title: payload.title, type: payload.type, start_time: payload.start_time, end_time: payload.end_time, force };
+
+    const res = await fetch(url, {
+      method,
+      headers: authHeaders(),
+      body: JSON.stringify(body),
+    });
+
+    if (res.status === 409) {
+      const alertData: ConflictAlert = await res.json();
+      setConflict(alertData);
+      setPendingEvent(payload);
+      return;
+    }
+
+    if (res.ok) {
+      setConflict(null);
+      setPendingEvent(null);
+      setParsedPreview(null);
+      setTitle("");
+      refreshAll();
+    }
+  };
+
+  const handleConfirmNLP = async () => {
+    if (!parsedPreview) return;
+    if (parsedPreview.intent_type === "task") {
+      const res = await fetch(`${API_BASE}/tasks`, {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify({
+          title: parsedPreview.title,
+          description: "Created via AI Natural Language Input",
+          priority: parsedPreview.priority || "medium",
+          estimated_hours: parsedPreview.estimated_hours || 2.0,
+          deadline: parsedPreview.end_time || parsedPreview.start_time,
+        }),
+      });
+      if (res.ok) {
+        setParsedPreview(null);
+        setNlpInput("");
+        setActiveTab("study");
+        refreshAll();
+      }
+    } else {
+      await submitSchedule({
+        title: parsedPreview.title,
+        type: parsedPreview.event_type,
+        start_time: parsedPreview.start_time,
+        end_time: parsedPreview.end_time,
+      });
+      setNlpInput("");
+    }
+  };
+
+  const handleNLPSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!nlpInput.trim()) return;
+    setNlpLoading(true);
+    try {
+      const res = await fetch(`${API_BASE}/ai/parse`, {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify({ prompt: nlpInput }),
+      });
+      setParsedPreview(await res.json());
+    } finally {
+      setNlpLoading(false);
+    }
+  };
+
+  const handleEventDrop = async (info: any) => {
+    const start_time = toLocal(info.event.start);
+    const end_time = info.event.end
+      ? toLocal(info.event.end)
+      : toLocal(new Date(info.event.start.getTime() + 3600000));
+
+    const existingItem = schedules.find((s) => s.id === info.event.id);
+
+    const res = await fetch(`${API_BASE}/schedules/${info.event.id}`, {
+      method: "PATCH",
+      headers: authHeaders(),
+      body: JSON.stringify({ start_time, end_time, force: false }),
+    });
+
+    if (res.status === 409) {
+      setConflict(await res.json());
+      setPendingEvent({
+        id: info.event.id,
+        title: existingItem ? existingItem.title : info.event.title.replace(/^\[.*?\]\s*/, ""),
+        type: existingItem ? existingItem.type : "study",
+        start_time,
+        end_time,
+      });
+      info.revert();
+    } else {
+      refreshAll();
+    }
+  };
+
+  const handleCreateTask = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!taskTitle || !taskDeadline) return;
+    const res = await fetch(`${API_BASE}/tasks`, {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify({
+        title: taskTitle,
+        description: taskDesc,
+        priority: taskPriority,
+        estimated_hours: Number(taskHours),
+        deadline: taskDeadline,
+      }),
+    });
+    if (res.ok) {
+      setTaskTitle("");
+      setTaskDesc("");
+      refreshAll();
+    }
+  };
+
+  const handleGenerateStudyPlan = async (taskId: string) => {
+    setGeneratingTaskId(taskId);
+    try {
+      const res = await fetch(`${API_BASE}/study-plans/generate`, {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify({ task_id: taskId }),
+      });
+      if (res.ok) {
+        await refreshAll();
+      } else {
+        alert("Failed to generate plan. Check if your API key is correct in the AI Settings.");
+      }
+    } finally {
+      setGeneratingTaskId(null);
+    }
+  };
+
+  const handleToggleSession = async (sessionId: string) => {
+    await fetch(`${API_BASE}/study-sessions/${sessionId}/toggle`, {
+      method: "PATCH",
+      headers: authHeaders(),
+    });
+    refreshAll();
+  };
+
+  const handleBalanceWorkload = async () => {
+    const res = await fetch(`${API_BASE}/workload/balance`, {
+      method: "POST",
+      headers: authHeaders(),
+    });
+    if (res.ok) {
+      const data = await res.json();
+      setDailyLoad(data.daily_summary);
+      setBalanceLogs(data.details);
+      refreshAll();
+    }
+  };
+
+  const handleCreateSemester = async () => {
+    await fetch(`${API_BASE}/semester-plans`, {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify({ semester_start: semStart, semester_end: semEnd }),
+    });
+    refreshAll();
+  };
+
+  const handleAddSemesterEvent = async (planId: string) => {
+    if (!semEventTitle || !semEventDate) return;
+    await fetch(`${API_BASE}/semester-events`, {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify({
+        semester_plan_id: planId,
+        title: semEventTitle,
+        type: semEventType,
+        date: semEventDate,
+      }),
+    });
+    setSemEventTitle("");
+    refreshAll();
+  };
+
+  const handleDeleteSemesterEvent = async (eventId: string) => {
+    if (!window.confirm("Are you sure you want to delete this milestone?")) return;
+    await fetch(`${API_BASE}/semester-events/${eventId}`, {
+      method: "DELETE",
+      headers: authHeaders(),
+    });
+    refreshAll();
+  };
+
+  const handleDeleteSemesterPlan = async (planId: string) => {
+    if (!window.confirm("Are you sure you want to delete this ENTIRE semester plan?")) return;
+    await fetch(`${API_BASE}/semester-plans/${planId}`, {
+      method: "DELETE",
+      headers: authHeaders(),
+    });
+    refreshAll();
+  };
+
+  const handleDistributeSemester = async (planId: string) => {
+    setSemStatusMsg("Generating & scheduling early study blocks with AI...");
+    const res = await fetch(`${API_BASE}/semester-plans/${planId}/distribute`, {
+      method: "POST",
+      headers: authHeaders(),
+    });
+    if (res.ok) {
+      const data = await res.json();
+      setSemStatusMsg(data.message);
+      refreshAll();
+    }
+  };
+
+  const calendarEvents = schedules.map((s) => ({
+    id: s.id,
+    title: `[${s.type.toUpperCase()}] ${s.title}`,
+    start: s.start_time,
+    end: s.end_time,
+    backgroundColor: TYPE_COLORS[s.type] || "#2563eb",
+    borderColor: TYPE_COLORS[s.type] || "#2563eb",
+  }));
+
+  return (
+    <div style={{ fontFamily: "system-ui, sans-serif", padding: "24px", maxWidth: "1400px", margin: "0 auto", color: "#0f172a" }}>
+      {/* Top Header & Navigation */}
+      <header
+        style={{
+          display: "flex",
+          justifyContent: "space-between",
+          alignItems: "center",
+          marginBottom: "24px",
+          borderBottom: "1px solid #e5e7eb",
+          paddingBottom: "16px",
+        }}
+      >
+        <div>
+          <h1 style={{ margin: 0, fontSize: "24px", color: "#0f172a" }}>
+            Web-Based AI-Assisted Schedule Management System
+          </h1>
+          <p style={{ margin: "6px 0 0", color: "#64748b", fontSize: "14px" }}>
+            Signed in as <strong style={{ color: "#0f172a" }}>{userName}</strong> | LLM-Agnostic Engine (Ollama / Cloud API)
+          </p>
+        </div>
+
+        <div style={{ display: "flex", gap: "10px" }}>
+          {(["calendar", "study", "workload", "semester"] as const).map((tab) => (
+            <button
+              key={tab}
+              onClick={() => setActiveTab(tab)}
+              style={{
+                padding: "10px 16px",
+                borderRadius: "6px",
+                border: "1px solid #cbd5e1",
+                background: activeTab === tab ? "#0f172a" : "#ffffff",
+                color: activeTab === tab ? "#ffffff" : "#0f172a",
+                cursor: "pointer",
+                fontWeight: 600,
+                fontSize: "14px",
+                textTransform: "capitalize",
+              }}
+            >
+              {tab === "calendar" && "Interactive Calendar"}
+              {tab === "study" && "Smart Study Planner"}
+              {tab === "workload" && "Workload Balancer"}
+              {tab === "semester" && "Semester Planner"}
+            </button>
+          ))}
+
+          <button
+            onClick={() => setShowSettingsModal(true)}
+            style={{
+              padding: "10px 16px",
+              borderRadius: "6px",
+              border: "1px solid #16a34a",
+              background: "#dcfce7",
+              color: "#166534",
+              cursor: "pointer",
+              fontWeight: 600,
+              fontSize: "14px",
+            }}
+          >
+            AI Settings
+          </button>
+
+          {token ? (
+            <button
+              onClick={handleLogout}
+              style={{
+                padding: "10px 16px",
+                borderRadius: "6px",
+                border: "1px solid #dc2626",
+                background: "#fee2e2",
+                color: "#991b1b",
+                cursor: "pointer",
+                fontWeight: 600,
+                fontSize: "14px",
+              }}
+            >
+              Logout
+            </button>
+          ) : (
+            <button
+              onClick={() => setShowAuthModal(true)}
+              style={{
+                padding: "10px 16px",
+                borderRadius: "6px",
+                border: "1px solid #2563eb",
+                background: "#eff6ff",
+                color: "#1d4ed8",
+                cursor: "pointer",
+                fontWeight: 600,
+                fontSize: "14px",
+              }}
+            >
+              JWT Account
+            </button>
+          )}
+        </div>
+      </header>
+
+      {/* AI Settings Modal */}
+      {showSettingsModal && (
+        <div style={{ background: "#f8fafc", border: "2px solid #16a34a", padding: "24px", borderRadius: "8px", marginBottom: "24px" }}>
+          <h3 style={{ marginTop: 0, fontSize: "20px", color: "#166534" }}>Custom AI API Settings</h3>
+          <div style={{ display: "flex", flexDirection: "column", gap: "12px", maxWidth: "600px" }}>
+            <label style={{ fontSize: "14px", fontWeight: 600, color: "#0f172a" }}>API Base URL</label>
+            <input type="text" value={apiBaseUrl} onChange={(e) => setApiBaseUrl(e.target.value)} placeholder="e.g., https://openrouter.ai/api/v1" style={inputStyle} />
+
+            <label style={{ fontSize: "14px", fontWeight: 600, color: "#0f172a" }}>API Key</label>
+            <input type="password" value={apiKey} onChange={(e) => setApiKey(e.target.value)} placeholder="sk-..." style={inputStyle} />
+
+            <label style={{ fontSize: "14px", fontWeight: 600, color: "#0f172a" }}>Model Name</label>
+            <input type="text" value={apiModel} onChange={(e) => setApiModel(e.target.value)} placeholder="e.g., google/gemini-2.0-flash-exp:free" style={inputStyle} />
+
+            <div style={{ display: "flex", gap: "10px", marginTop: "12px", alignItems: "center" }}>
+              <button onClick={saveSettings} style={{ background: "#16a34a", color: "white", padding: "10px 20px", borderRadius: "6px", border: "none", cursor: "pointer", fontWeight: 600, fontSize: "14px" }}>Save Settings</button>
+
+              <button onClick={handleTestConnection} disabled={testStatus?.type === "loading"} style={{ background: "#2563eb", color: "white", padding: "10px 20px", borderRadius: "6px", border: "none", cursor: "pointer", fontWeight: 600, fontSize: "14px" }}>
+                {testStatus?.type === "loading" ? "Testing..." : "Test Connection"}
+              </button>
+
+              <button onClick={() => setShowSettingsModal(false)} style={{ background: "#e2e8f0", color: "#0f172a", padding: "10px 20px", borderRadius: "6px", border: "none", cursor: "pointer", fontSize: "14px" }}>Close</button>
+            </div>
+
+            {testStatus && (
+              <div
+                style={{
+                  marginTop: "12px",
+                  padding: "12px",
+                  borderRadius: "6px",
+                  background: testStatus.type === "success" ? "#dcfce7" : testStatus.type === "error" ? "#fee2e2" : "#eff6ff",
+                  color: testStatus.type === "success" ? "#166534" : testStatus.type === "error" ? "#991b1b" : "#1e3a8a",
+                  border: `1px solid ${testStatus.type === "success" ? "#16a34a" : testStatus.type === "error" ? "#dc2626" : "#3b82f6"}`,
+                  fontSize: "14px",
+                }}
+              >
+                <strong>{testStatus.type === "success" ? "\u2705 " : testStatus.type === "error" ? "\u274C " : "\u23F3 "}</strong>
+                {testStatus.msg}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* JWT Auth Modal */}
+      {showAuthModal && (
+        <div style={{ background: "#f8fafc", border: "1px solid #94a3b8", padding: "24px", borderRadius: "8px", marginBottom: "24px" }}>
+          <h3 style={{ marginTop: 0, fontSize: "20px", color: "#0f172a" }}>{isRegister ? "Register New Account" : "Sign In with JWT"}</h3>
+          <form onSubmit={handleAuthSubmit} style={{ display: "flex", gap: "12px", flexWrap: "wrap" }}>
+            {isRegister && (
+              <input type="text" placeholder="Full Name" value={authName} onChange={(e) => setAuthName(e.target.value)} required style={{ ...inputStyle, maxWidth: "280px" }} />
+            )}
+            <input type="email" placeholder="Email" value={authEmail} onChange={(e) => setAuthEmail(e.target.value)} required style={{ ...inputStyle, maxWidth: "280px" }} />
+            <input type="password" placeholder="Password" value={authPassword} onChange={(e) => setAuthPassword(e.target.value)} required style={{ ...inputStyle, maxWidth: "280px" }} />
+            <button type="submit" style={{ background: "#2563eb", color: "white", padding: "10px 20px", borderRadius: "6px", border: "none", cursor: "pointer", fontWeight: 600, fontSize: "14px" }}>{isRegister ? "Register" : "Login"}</button>
+            <button type="button" onClick={() => setIsRegister(!isRegister)} style={{ background: "transparent", border: "none", color: "#2563eb", cursor: "pointer", fontWeight: 600, fontSize: "14px" }}>{isRegister ? "Already have an account? Login" : "Need an account? Register"}</button>
+            <button type="button" onClick={() => setShowAuthModal(false)} style={{ background: "#e2e8f0", padding: "10px 16px", borderRadius: "6px", border: "none", cursor: "pointer", color: "#0f172a", fontSize: "14px" }}>Close</button>
+          </form>
+        </div>
+      )}
+
+      {/* Natural Language Input Bar */}
+      <form onSubmit={handleNLPSubmit} style={{ display: "flex", gap: "12px", background: "#f8fafc", padding: "16px", borderRadius: "8px", border: "1px solid #cbd5e1", marginBottom: "24px" }}>
+        <input type="text" value={nlpInput} onChange={(e) => setNlpInput(e.target.value)} placeholder='Natural Language Command: e.g., "Schedule a 2-hour study block before Friday exam at 14:00"' style={{ ...inputStyle, flex: 1, fontSize: "15px" }} />
+        <button type="submit" disabled={nlpLoading} style={{ background: "#0f172a", color: "white", padding: "10px 20px", borderRadius: "6px", border: "none", cursor: "pointer", fontWeight: 600, fontSize: "15px" }}>{nlpLoading ? "Parsing..." : "AI Parse Command"}</button>
+      </form>
+
+      {parsedPreview && (
+        <div style={{ background: "#eff6ff", border: "1px solid #60a5fa", padding: "16px", borderRadius: "8px", marginBottom: "24px", display: "flex", justifyContent: "space-between", alignItems: "center", color: "#1e3a8a", fontSize: "15px" }}>
+          <div>
+            <strong>AI Extracted ({parsedPreview.intent_type.toUpperCase()}):</strong> {parsedPreview.title} ({parsedPreview.event_type.toUpperCase()}) |{" "}
+            {parsedPreview.start_time.replace("T", " ")} {"\u2192"} {parsedPreview.end_time.replace("T", " ")}
+          </div>
+          <div style={{ display: "flex", gap: "10px" }}>
+            <button onClick={handleConfirmNLP} style={{ background: "#16a34a", color: "white", padding: "8px 16px", borderRadius: "6px", border: "none", cursor: "pointer", fontSize: "14px", fontWeight: 600 }}>
+              {parsedPreview.intent_type === "task" ? "Confirm & Save Task" : "Confirm & Schedule"}
+            </button>
+            <button onClick={() => setParsedPreview(null)} style={{ background: "#e2e8f0", padding: "8px 16px", borderRadius: "6px", border: "none", cursor: "pointer", color: "#0f172a", fontSize: "14px" }}>Cancel</button>
+          </div>
+        </div>
+      )}
+
+      {conflict && (
+        <div style={{ background: "#fef2f2", border: "2px solid #ef4444", padding: "20px", borderRadius: "8px", marginBottom: "24px" }}>
+          <h3 style={{ margin: "0 0 10px", color: "#b91c1c", fontSize: "18px" }}>Conflict Detection Engine Alert</h3>
+          <p style={{ margin: "0 0 12px", color: "#7f1d1d", fontSize: "15px" }}>{conflict.message}</p>
+          {pendingEvent && conflict.suggested_resolutions.length > 0 && (
+            <div style={{ marginBottom: "12px" }}>
+              <strong style={{ color: "#7f1d1d", fontSize: "14px" }}>Suggested Conflict-Free Slots:</strong>
+              <div style={{ display: "flex", gap: "10px", marginTop: "10px", flexWrap: "wrap" }}>
+                {conflict.suggested_resolutions.map((slot, idx) => (
+                  <button key={idx} onClick={() => submitSchedule({ ...pendingEvent, start_time: slot.start_time, end_time: slot.end_time })} style={{ background: "#ffffff", border: "1px solid #16a34a", color: "#15803d", padding: "8px 14px", borderRadius: "6px", cursor: "pointer", fontWeight: 600, fontSize: "14px" }}>Move to {slot.label}</button>
+                ))}
+              </div>
+            </div>
+          )}
+          <div style={{ display: "flex", gap: "10px" }}>
+            {pendingEvent && (
+              <button onClick={() => submitSchedule(pendingEvent, true)} style={{ background: "#dc2626", color: "white", padding: "8px 14px", borderRadius: "6px", border: "none", cursor: "pointer", fontSize: "14px" }}>Force Overlap Anyway</button>
+            )}
+            <button onClick={() => setConflict(null)} style={{ background: "#e5e7eb", padding: "8px 14px", borderRadius: "6px", border: "none", cursor: "pointer", color: "#0f172a", fontSize: "14px" }}>Dismiss</button>
+          </div>
+        </div>
+      )}
+
+      {/* ==================== TAB 1: INTERACTIVE CALENDAR ==================== */}
+      {activeTab === "calendar" && (
+        <div style={{ display: "grid", gridTemplateColumns: "320px 1fr", gap: "24px" }}>
+          <div style={{ background: "#f9fafb", padding: "20px", borderRadius: "8px", border: "1px solid #e5e7eb", height: "fit-content" }}>
+            <h3 style={{ marginTop: 0, fontSize: "18px", color: "#0f172a", marginBottom: "16px" }}>Add Schedule Event</h3>
+            <div style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
+              <input type="text" placeholder="Title (e.g., Operating Systems Lecture)" value={title} onChange={(e) => setTitle(e.target.value)} style={inputStyle} />
+              <select value={type} onChange={(e) => setType(e.target.value as any)} style={inputStyle}>
+                <option value="study">Study Session (Green)</option>
+                <option value="class">Class (Blue)</option>
+                <option value="exam">Exam (Red)</option>
+                <option value="event">Event (Purple)</option>
+              </select>
+              <label style={{ fontSize: "13px", fontWeight: 600, color: "#0f172a" }}>Start Time</label>
+              <input type="datetime-local" value={startTime} onChange={(e) => setStartTime(e.target.value)} style={inputStyle} />
+              <label style={{ fontSize: "13px", fontWeight: 600, color: "#0f172a" }}>End Time</label>
+              <input type="datetime-local" value={endTime} onChange={(e) => setEndTime(e.target.value)} style={inputStyle} />
+              <button onClick={() => { if (title && startTime && endTime) submitSchedule({ title, type, start_time: startTime, end_time: endTime }); }} style={{ background: "#2563eb", color: "white", padding: "12px", borderRadius: "6px", border: "none", cursor: "pointer", fontWeight: 600, fontSize: "15px", marginTop: "8px" }}>Add to Calendar</button>
+            </div>
+          </div>
+
+          <div>
+            <FullCalendar
+              plugins={[dayGridPlugin, timeGridPlugin, interactionPlugin]}
+              initialView="timeGridWeek"
+              headerToolbar={{
+                left: "prev,next today",
+                center: "title",
+                right: "timeGridWeek,dayGridMonth",
+              }}
+              editable={true}
+              eventDrop={handleEventDrop}
+              events={calendarEvents}
+              slotMinTime="07:00:00"
+              slotMaxTime="23:00:00"
+              allDaySlot={false}
+              height="750px"
+              eventClick={(info) => {
+                if (window.confirm(`Delete '${info.event.title}'?`)) {
+                  fetch(`${API_BASE}/schedules/${info.event.id}`, {
+                    method: "DELETE",
+                    headers: authHeaders(),
+                  }).then(() => refreshAll());
+                }
+              }}
+            />
+          </div>
+        </div>
+      )}
+
+      {/* ==================== TAB 2: TASKS & SMART STUDY PLANNER ==================== */}
+      {activeTab === "study" && (
+        <div style={{ display: "grid", gridTemplateColumns: "360px 1fr", gap: "24px" }}>
+          <form onSubmit={handleCreateTask} style={{ background: "#f9fafb", padding: "20px", borderRadius: "8px", border: "1px solid #e5e7eb", height: "fit-content" }}>
+            <h3 style={{ marginTop: 0, fontSize: "18px", color: "#0f172a", marginBottom: "16px" }}>Create Exam / Study Task</h3>
+            <div style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
+              <input type="text" placeholder="Exam or Task Title (e.g., Database Systems Final)" value={taskTitle} onChange={(e) => setTaskTitle(e.target.value)} required style={inputStyle} />
+              <textarea placeholder="Syllabus topics or description" value={taskDesc} onChange={(e) => setTaskDesc(e.target.value)} rows={3} style={{ ...inputStyle, resize: "vertical" }} />
+              <label style={{ fontSize: "13px", fontWeight: 600, color: "#0f172a" }}>Priority</label>
+              <select value={taskPriority} onChange={(e) => setTaskPriority(e.target.value as any)} style={inputStyle}>
+                <option value="high">High Priority</option>
+                <option value="medium">Medium Priority</option>
+                <option value="low">Low Priority</option>
+              </select>
+              <label style={{ fontSize: "13px", fontWeight: 600, color: "#0f172a" }}>Estimated Study Hours</label>
+              <input type="number" min={1} max={40} value={taskHours} onChange={(e) => setTaskHours(Number(e.target.value))} style={inputStyle} />
+              <label style={{ fontSize: "13px", fontWeight: 600, color: "#0f172a" }}>Exam / Task Deadline</label>
+              <input type="datetime-local" value={taskDeadline} onChange={(e) => setTaskDeadline(e.target.value)} required style={inputStyle} />
+              <button type="submit" style={{ background: "#0f172a", color: "white", padding: "12px", borderRadius: "6px", border: "none", cursor: "pointer", fontWeight: 600, fontSize: "15px", marginTop: "8px" }}>Save Task</button>
+            </div>
+          </form>
+
+          <div>
+            <h3 style={{ marginTop: 0, fontSize: "20px", color: "#0f172a", marginBottom: "16px" }}>Your Tasks & AI Smart Study Session Generator</h3>
+            {tasks.length === 0 ? (
+              <p style={{ color: "#64748b", fontSize: "15px" }}>No tasks yet. Create an exam or study task on the left to generate an AI study plan.</p>
+            ) : (
+              <div style={{ display: "flex", flexDirection: "column", gap: "12px", marginBottom: "32px" }}>
+                {tasks.map((t) => (
+                  <div key={t.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "16px", borderRadius: "8px", border: "1px solid #cbd5e1", background: "#ffffff" }}>
+                    <div>
+                      <strong style={{ color: "#0f172a", fontSize: "16px" }}>{t.title}</strong>{" "}
+                      <span style={{ fontSize: "15px" }}>({t.priority.toUpperCase()}) {"\u2014"} {t.estimated_hours} hrs | Deadline: {t.deadline.replace("T", " ")}</span>
+                      {t.description && <div style={{ fontSize: "14px", color: "#475569", marginTop: "6px" }}>{t.description}</div>}
+                    </div>
+                    <div style={{ display: "flex", gap: "10px" }}>
+                      <button onClick={() => handleGenerateStudyPlan(t.id)} disabled={generatingTaskId === t.id} style={{ background: "#16a34a", color: "white", padding: "10px 16px", borderRadius: "6px", border: "none", cursor: "pointer", fontWeight: 600, fontSize: "14px" }}>{generatingTaskId === t.id ? "AI Generating Subtopics & Slots..." : "Generate Smart Study Plan"}</button>
+                      <button onClick={() => fetch(`${API_BASE}/tasks/${t.id}`, { method: "DELETE", headers: authHeaders() }).then(() => refreshAll())} style={{ background: "#fee2e2", color: "#991b1b", padding: "10px 16px", borderRadius: "6px", border: "none", cursor: "pointer", fontSize: "14px", fontWeight: 600 }}>Delete</button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <h3 style={{ fontSize: "20px", color: "#0f172a", marginBottom: "16px" }}>Generated Study Plans & Auto-Scheduled Sessions</h3>
+            {studyPlans.map((plan) => (
+              <div key={plan.id} style={{ background: "#f8fafc", border: "1px solid #94a3b8", borderRadius: "8px", padding: "20px", marginBottom: "20px" }}>
+                <h4 style={{ margin: "0 0 12px", fontSize: "16px", color: "#0f172a" }}>Study Plan for: {plan.task_title} ({plan.sessions.length} Auto-Scheduled Sessions)</h4>
+                <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
+                  {plan.sessions.map((sess) => (
+                    <div key={sess.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", background: sess.completed ? "#dcfce7" : "#ffffff", padding: "12px 16px", borderRadius: "6px", border: "1px solid #cbd5e1", fontSize: "15px" }}>
+                      <div style={{ color: "#0f172a" }}>
+                        <span style={{ textDecoration: sess.completed ? "line-through" : "none", fontWeight: 600 }}>{sess.topic}</span> ({sess.duration_minutes} mins) {"\u2014"} Scheduled: {sess.scheduled_start.replace("T", " ")}
+                      </div>
+                      <button onClick={() => handleToggleSession(sess.id)} style={{ background: sess.completed ? "#15803d" : "#e2e8f0", color: sess.completed ? "white" : "#0f172a", padding: "8px 14px", borderRadius: "4px", border: "none", cursor: "pointer", fontWeight: 600, fontSize: "13px" }}>{sess.completed ? "Completed \u2713" : "Mark Complete"}</button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* ==================== TAB 3: WORKLOAD BALANCING MODULE ==================== */}
+      {activeTab === "workload" && (
+        <div>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "24px" }}>
+            <div>
+              <h2 style={{ margin: 0, fontSize: "24px", color: "#0f172a" }}>Weekly Workload Balancing Module</h2>
+              <p style={{ margin: "6px 0 0", color: "#475569", fontSize: "15px" }}>Analyzes daily task density across the next 7 days and redistributes flexible study/event blocks from overloaded days (&gt;5 hrs).</p>
+            </div>
+            <button onClick={handleBalanceWorkload} style={{ background: "#2563eb", color: "white", padding: "12px 24px", borderRadius: "6px", border: "none", cursor: "pointer", fontWeight: 600, fontSize: "15px" }}>Auto-Balance Weekly Workload</button>
+          </div>
+
+          {balanceLogs.length > 0 && (
+            <div style={{ background: "#eff6ff", border: "1px solid #60a5fa", padding: "20px", borderRadius: "8px", marginBottom: "24px", color: "#1e3a8a", fontSize: "15px" }}>
+              <strong style={{ fontSize: "16px" }}>Workload Redistribution Log:</strong>
+              <ul style={{ margin: "10px 0 0", paddingLeft: "20px" }}>
+                {balanceLogs.map((log, i) => (<li key={i} style={{ marginBottom: "6px" }}>{log}</li>))}
+              </ul>
+            </div>
+          )}
+
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(7, 1fr)", gap: "16px" }}>
+            {dailyLoad.map((day, idx) => (
+              <div key={idx} style={{ padding: "20px 16px", borderRadius: "8px", border: day.overloaded ? "2px solid #dc2626" : "1px solid #cbd5e1", background: day.overloaded ? "#fef2f2" : "#f8fafc" }}>
+                <div style={{ fontWeight: 700, marginBottom: "10px", color: "#0f172a", fontSize: "15px" }}>{day.date}</div>
+                <div style={{ fontSize: "28px", fontWeight: 800, color: day.overloaded ? "#dc2626" : "#0f172a" }}>{day.total_hours} hrs</div>
+                <div style={{ fontSize: "14px", color: "#475569", marginTop: "6px" }}>{day.event_count} scheduled items</div>
+                {day.overloaded && (<div style={{ marginTop: "10px", fontSize: "13px", fontWeight: 700, color: "#b91c1c" }}>OVERLOADED (&gt;5h)</div>)}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* ==================== TAB 4: SEMESTER PLANNER ==================== */}
+      {activeTab === "semester" && (
+        <div>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "24px" }}>
+            <div>
+              <h2 style={{ margin: 0, fontSize: "24px", color: "#0f172a" }}>Macro-Level Semester Planner</h2>
+              <p style={{ margin: "6px 0 0", color: "#475569", fontSize: "15px" }}>Identifies high-risk weeks with overlapping exams/deadlines and pre-emptively distributes preparatory study sessions.</p>
+            </div>
+            {semesterPlans.length === 0 && (
+              <button onClick={handleCreateSemester} style={{ background: "#0f172a", color: "white", padding: "12px 24px", borderRadius: "6px", border: "none", cursor: "pointer", fontWeight: 600, fontSize: "15px" }}>Initialize Fall/Spring Semester Plan</button>
+            )}
+          </div>
+
+          {semStatusMsg && (<div style={{ background: "#dcfce7", border: "1px solid #16a34a", padding: "16px", borderRadius: "8px", marginBottom: "20px", color: "#166534", fontSize: "15px", fontWeight: 600 }}>{semStatusMsg}</div>)}
+
+          {semesterPlans.map((sp) => (
+            <div key={sp.id} style={{ background: "#f8fafc", border: "1px solid #cbd5e1", borderRadius: "8px", padding: "24px", marginBottom: "24px" }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "20px" }}>
+                <h3 style={{ margin: 0, fontSize: "20px", color: "#0f172a" }}>Semester Window: {sp.semester_start.slice(0, 10)} {"\u2192"} {sp.semester_end.slice(0, 10)}</h3>
+                <div style={{ display: "flex", gap: "12px" }}>
+                  <button onClick={() => handleDistributeSemester(sp.id)} style={{ background: "#16a34a", color: "white", padding: "12px 20px", borderRadius: "6px", border: "none", cursor: "pointer", fontWeight: 600, fontSize: "15px" }}>Pre-Emptively Distribute Study Load into Calendar</button>
+                  <button onClick={() => handleDeleteSemesterPlan(sp.id)} style={{ background: "#fee2e2", color: "#991b1b", padding: "12px 20px", borderRadius: "6px", border: "none", cursor: "pointer", fontWeight: 600, fontSize: "15px" }}>Delete Plan</button>
+                </div>
+              </div>
+
+              {sp.high_risk_weeks.length > 0 && (
+                <div style={{ background: "#fef2f2", border: "1px solid #ef4444", padding: "16px", borderRadius: "6px", marginBottom: "20px" }}>
+                  <strong style={{ color: "#b91c1c", display: "block", marginBottom: "6px", fontSize: "16px" }}>High-Risk Overlapping Deadline Periods Detected:</strong>
+                  <div style={{ color: "#7f1d1d", fontSize: "15px", paddingLeft: "8px" }}>
+                    {sp.high_risk_weeks.map((w, i) => (<div key={i} style={{ marginTop: "4px" }}>{"\u26A0\uFE0F"} {w}</div>))}
+                  </div>
+                </div>
+              )}
+
+              <div style={{ display: "flex", gap: "12px", marginBottom: "20px", alignItems: "center", flexWrap: "wrap" }}>
+                <input type="text" placeholder="Milestone (e.g., Algorithms Midterm)" value={semEventTitle} onChange={(e) => setSemEventTitle(e.target.value)} style={{ ...inputStyle, flex: "1 1 250px" }} />
+                <select value={semEventType} onChange={(e) => setSemEventType(e.target.value)} style={{ ...inputStyle, flex: "0 0 160px" }}>
+                  <option value="exam">Final Exam</option>
+                  <option value="midterm">Midterm</option>
+                  <option value="project">Project Deadline</option>
+                </select>
+                <input type="datetime-local" value={semEventDate} onChange={(e) => setSemEventDate(e.target.value)} style={{ ...inputStyle, flex: "0 0 200px" }} />
+                <button onClick={() => handleAddSemesterEvent(sp.id)} style={{ background: "#2563eb", color: "white", padding: "10px 20px", borderRadius: "6px", border: "none", cursor: "pointer", flex: "0 0 auto", fontSize: "15px", fontWeight: 600 }}>Add Milestone</button>
+              </div>
+
+              <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
+                {sp.events.map((ev) => (
+                  <div key={ev.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "12px 16px", borderRadius: "6px", background: "#ffffff", border: ev.risk_level === "high" ? "2px solid #dc2626" : "1px solid #cbd5e1", fontSize: "15px" }}>
+                    <div style={{ color: "#0f172a", display: "flex", alignItems: "center", gap: "12px" }}>
+                      <strong>{ev.title}</strong> <span>({ev.type.toUpperCase()}) {"\u2014"} {ev.date.replace("T", " ")}</span>
+                      <span style={{ padding: "2px 10px", borderRadius: "999px", fontSize: "12px", fontWeight: 700, background: ev.risk_level === "high" ? "#fee2e2" : ev.risk_level === "medium" ? "#fef3c7" : "#dcfce7", color: ev.risk_level === "high" ? "#991b1b" : ev.risk_level === "medium" ? "#92400e" : "#166534" }}>RISK: {ev.risk_level.toUpperCase()}</span>
+                    </div>
+                    <button onClick={() => handleDeleteSemesterEvent(ev.id)} style={{ background: "#fee2e2", color: "#991b1b", padding: "6px 12px", borderRadius: "4px", border: "none", cursor: "pointer", fontSize: "13px", fontWeight: 600 }}>Delete</button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+=== FILE: frontend/src/api.ts ===
+export interface ScheduleItem {
+  id: string;
+  title: string;
+  type: "class" | "exam" | "event" | "study";
+  start_time: string;
+  end_time: string;
+}
+
+export interface ResolutionSlot {
+  start_time: string;
+  end_time: string;
+  label: string;
+}
+
+export interface ConflictAlert {
+  message: string;
+  conflicting_events: ScheduleItem[];
+  suggested_resolutions: ResolutionSlot[];
+}
+
+export interface NLPParsedOutput {
+  intent_type: string;
+  title: string;
+  event_type: "class" | "exam" | "event" | "study";
+  priority: string;
+  start_time: string;
+  end_time: string;
+  estimated_hours: number;
+}
+
+export interface TaskItem {
+  id: string;
+  title: string;
+  description?: string;
+  priority: "low" | "medium" | "high";
+  estimated_hours: number;
+  deadline: string;
+}
+
+export interface StudySessionItem {
+  id: string;
+  plan_id: string;
+  topic: string;
+  duration_minutes: number;
+  scheduled_start: string;
+  completed: boolean;
+}
+
+export interface StudyPlanItem {
+  id: string;
+  task_id: string;
+  task_title: string;
+  generated_at: string;
+  status: string;
+  sessions: StudySessionItem[];
+}
+
+export interface DailyLoadItem {
+  date: string;
+  total_hours: number;
+  event_count: number;
+  overloaded: boolean;
+}
+
+export interface WorkloadBalanceResponse {
+  moved_events_count: number;
+  details: string[];
+  daily_summary: DailyLoadItem[];
+}
+
+export interface SemesterEventItem {
+  id: string;
+  semester_plan_id: string;
+  title: string;
+  type: string;
+  date: string;
+  risk_level: "low" | "medium" | "high";
+}
+
+export interface SemesterPlanItem {
+  id: string;
+  semester_start: string;
+  semester_end: string;
+  created_at: string;
+  events: SemesterEventItem[];
+  high_risk_weeks: string[];
+}
+
