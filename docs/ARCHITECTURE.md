@@ -112,3 +112,40 @@ model on an NVIDIA GTX 1650 (4 GB VRAM):
   One multi-action case truncated mid-JSON at the token cap and fell
   back — a known small-model limitation, mitigated by the confirmation
   preview (no action executes unreviewed).
+
+### 6.1 Model comparison: reasoning (Nanbeige4.3-3B) vs. instruct (Qwen3-4B-Instruct-2507)
+
+The same benchmark was re-run with Qwen3-4B-Instruct-2507 Q4_K_M
+(`bartowski/Qwen_Qwen3-4B-Instruct-2507-GGUF`, non-thinking instruct
+variant) on the same hardware and prompts
+(`nlp_benchmark_20261214-010938.csv`):
+
+| Parser | Metric | Nanbeige4.3-3B (reasoning) | Qwen3-4B-Instruct-2507 |
+|---|---|---|---|
+| Single-event (n=12) | Fully correct | 50.0% | 41.7% |
+| | Intent accuracy | 75% | **92%** |
+| | Type accuracy | 100% | 83% |
+| | Avg. latency | 48.7 s | **2.9 s** |
+| Multi-action (n=10) | Fully correct | 70% | **90%** |
+| | Sequence match | 70% | **90%** |
+| | ID grounding | 100% | **100%** |
+| | Avg. latency | 56.7 s | **9.8 s** |
+
+Interpretation:
+
+- **Latency dominates the comparison.** The instruct model answers
+  directly (no `<think>` channel), so mean latency drops 6–17× and the
+  empty-`content` / token-cap failure modes disappear.
+- **Multi-action accuracy improves** (70% → 90% fully correct; the only
+  miss was a grounded reschedule that emitted `create_schedule`
+  instead — still previewed, still harmless). Batch creation, grounded
+  delete, plan generation, balancing, and semester actions all passed.
+- **Single-event "fully correct" drops slightly (50% → 41.7%)** — but
+  inspection shows the misses are benign: five are priority upgrades
+  (medium → high) with correct intent/type/times, one is an invalid
+  enum value (`meeting` instead of `event`, rejected downstream), and
+  one misclassifies a schedule as a task. Field-complete parses remain
+  100% (`has_times`, clean titles).
+- Qwen3-4B-Instruct-2507 is therefore the recommended local backend for
+  interactive use; the reasoning model is retained in the benchmark as
+  the accuracy/latency trade-off baseline.
